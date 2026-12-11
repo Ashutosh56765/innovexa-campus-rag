@@ -19,6 +19,7 @@ const { buildCitationsFromSources } = require('./citations');
 const { validateRagInput } = require('./validation');
 const {
   getRagConfig,
+  loadStandaloneEnv,
   MAX_TOP_K,
   MAX_NUM_CANDIDATES,
   MAX_CHUNKS_LIMIT,
@@ -42,7 +43,7 @@ const DOC_ID_2 = '65f1a2b3c4d5e6f7a8b9c102';
 
 const BASE_CONFIG = {
   embeddingModel: 'gemini-embedding-001',
-  generationModel: 'gemini-2.5-flash',
+  generationModel: 'gemini-3.5-flash-lite',
   vectorIndexName: 'campus_document_chunks_vector_index',
   embeddingDimensions: 4,
   topK: 6,
@@ -61,11 +62,15 @@ function createModernGeminiMock({
     answer: 'Students must maintain at least 75% attendance.',
     usedSources: [1],
   },
+  onEmbed,
   onGenerate,
 } = {}) {
   return {
     models: {
-      async embedContent() {
+      async embedContent(req) {
+        if (onEmbed) {
+          onEmbed(req);
+        }
         return { embeddings: [{ values: vector }] };
       },
       async generateContent(req) {
@@ -90,12 +95,16 @@ function createLegacyGeminiMock({
     answer: 'Midterm exams start on October 15.',
     usedSources: [1],
   },
+  onEmbed,
 } = {}) {
   return {
     getGenerativeModel({ model }) {
       return {
         model,
-        async embedContent() {
+        async embedContent(req) {
+          if (onEmbed) {
+            onEmbed(req);
+          }
           return { embedding: { values: vector } };
         },
         async generateContent() {
@@ -205,21 +214,42 @@ test('missing shared dependencies and placeholder config fail closed', async () 
     (err) => err instanceof RagError && err.code === RAG_ERROR_CODES.CONFIGURATION_ERROR
   );
 
-  await assert.rejects(
-    () =>
-      generateGroundedAnswer(
-        {
-          question: 'What is the library timing?',
-          ownerId: VALID_OWNER_ID,
-          role: 'student',
-        },
-        {
-          config: BASE_CONFIG,
-        }
-      ),
-    (err) =>
-      err instanceof RagError && err.code === RAG_ERROR_CODES.DEPENDENCY_UNAVAILABLE
-  );
+  const Module = require('node:module');
+  const originalLoad = Module._load;
+  Module._load = function patchedLoad(request, parent, isMain) {
+    if (
+      (request === '../../config/gemini' ||
+        request === '../../models/DocumentChunk') &&
+      parent &&
+      typeof parent.filename === 'string' &&
+      parent.filename.endsWith('dependencies.js')
+    ) {
+      const missingErr = new Error(`Cannot find module '${request}'`);
+      missingErr.code = 'MODULE_NOT_FOUND';
+      throw missingErr;
+    }
+    return originalLoad.call(this, request, parent, isMain);
+  };
+
+  try {
+    await assert.rejects(
+      () =>
+        generateGroundedAnswer(
+          {
+            question: 'What is the library timing?',
+            ownerId: VALID_OWNER_ID,
+            role: 'student',
+          },
+          {
+            config: BASE_CONFIG,
+          }
+        ),
+      (err) =>
+        err instanceof RagError && err.code === RAG_ERROR_CODES.DEPENDENCY_UNAVAILABLE
+    );
+  } finally {
+    Module._load = originalLoad;
+  }
 });
 
 test('buildVectorSearchFilter enforces strict ownership across all roles and optional filters', () => {
@@ -795,4 +825,159 @@ test('config and embeddings enforce hard upper bounds against resource exhaustio
       }),
     (err) => err instanceof RagError && err.code === RAG_ERROR_CODES.VALIDATION_ERROR
   );
+});
+
+test('getGeminiClient converts lazy proxy GEMINI_CONFIGURATION_ERROR without leaking details and preserves unrelated errors', () => {
+  const Module = require('node:module');
+  const { getGeminiClient } = require('./dependencies');
+  const originalLoad = Module._load;
+
+  let proxyBehavior = 'config_error';
+  const lazyGenAI = new Proxy(
+    {},
+    {
+      get(_target, prop) {
+        if (prop === 'models') {
+          if (proxyBehavior === 'config_error') {
+            const appError = new Error(
+              'GEMINI_API_KEY is missing in server/.env (AIzaSySecret123456789012345)'
+            );
+            appError.name = 'AppError';
+            appError.code = 'GEMINI_CONFIGURATION_ERROR';
+            throw appError;
+          }
+          if (proxyBehavior === 'rag_error') {
+            throw new RagError(
+              RAG_ERROR_CODES.CONFIGURATION_ERROR,
+              'Existing RAG config error.',
+              { statusCode: 500 }
+            );
+          }
+          throw new TypeError('Unrelated proxy failure');
+        }
+        return undefined;
+      },
+    }
+  );
+
+  Module._load = function patchedLoad(request, parent, isMain) {
+    if (
+      request === '../../config/gemini' &&
+      parent &&
+      typeof parent.filename === 'string' &&
+      parent.filename.endsWith('dependencies.js')
+    ) {
+      return { genAI: lazyGenAI };
+    }
+    return originalLoad.call(this, request, parent, isMain);
+  };
+
+  try {
+    assert.throws(
+      () => getGeminiClient(),
+      (err) =>
+        err instanceof RagError &&
+        err.code === RAG_ERROR_CODES.DEPENDENCY_UNAVAILABLE &&
+        err.statusCode === 503 &&
+        !err.cause &&
+        !err.message.includes('GEMINI_API_KEY') &&
+        !err.message.includes('AIza')
+    );
+
+    proxyBehavior = 'rag_error';
+    assert.throws(
+      () => getGeminiClient(),
+      (err) =>
+        err instanceof RagError &&
+        err.code === RAG_ERROR_CODES.CONFIGURATION_ERROR &&
+        err.message === 'Existing RAG config error.'
+    );
+
+    proxyBehavior = 'unrelated_error';
+    assert.throws(
+      () => getGeminiClient(),
+      (err) => err instanceof TypeError && err.message === 'Unrelated proxy failure'
+    );
+  } finally {
+    Module._load = originalLoad;
+  }
+});
+
+test('embedQuery and embedChunks forward outputDimensionality to Gemini SDKs when configured', async () => {
+  const modernEmbedRequests = [];
+  const modernGenAI = createModernGeminiMock({
+    vector: [0.1, 0.2, 0.3, 0.4],
+    onEmbed: (req) => modernEmbedRequests.push(req),
+  });
+
+  await embedQuery('Attendance rule?', {
+    config: BASE_CONFIG,
+    dependencies: { genAI: modernGenAI },
+  });
+  await embedChunks(['Chunk one'], {
+    config: { ...BASE_CONFIG, embeddingDimensions: null },
+    dependencies: { genAI: modernGenAI },
+  });
+
+  assert.equal(modernEmbedRequests[0].config.outputDimensionality, 4);
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(
+      modernEmbedRequests[1].config,
+      'outputDimensionality'
+    ),
+    false
+  );
+
+  const legacyEmbedRequests = [];
+  const legacyGenAI = createLegacyGeminiMock({
+    vector: [0.5, 0.6, 0.7, 0.8],
+    onEmbed: (req) => legacyEmbedRequests.push(req),
+  });
+
+  await embedQuery('Exam dates?', {
+    config: BASE_CONFIG,
+    dependencies: { genAI: legacyGenAI },
+  });
+  assert.equal(legacyEmbedRequests[0].outputDimensionality, 4);
+});
+
+test('loadStandaloneEnv loads missing keys from .env without overwriting existing process.env', () => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'innovexa-rag-env-'));
+  const envFile = path.join(tempDir, '.env');
+  fs.writeFileSync(
+    envFile,
+    [
+      '# comment',
+      'RAG_TEST_LOADED_KEY="hello world"',
+      'RAG_TEST_EXISTING_KEY=from_file',
+    ].join('\n'),
+    'utf8'
+  );
+
+  const prevLoaded = process.env.RAG_TEST_LOADED_KEY;
+  const prevExisting = process.env.RAG_TEST_EXISTING_KEY;
+  delete process.env.RAG_TEST_LOADED_KEY;
+  process.env.RAG_TEST_EXISTING_KEY = 'from_process';
+
+  try {
+    loadStandaloneEnv([envFile], true);
+    assert.equal(process.env.RAG_TEST_LOADED_KEY, 'hello world');
+    assert.equal(process.env.RAG_TEST_EXISTING_KEY, 'from_process');
+  } finally {
+    if (prevLoaded === undefined) {
+      delete process.env.RAG_TEST_LOADED_KEY;
+    } else {
+      process.env.RAG_TEST_LOADED_KEY = prevLoaded;
+    }
+    if (prevExisting === undefined) {
+      delete process.env.RAG_TEST_EXISTING_KEY;
+    } else {
+      process.env.RAG_TEST_EXISTING_KEY = prevExisting;
+    }
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
 });

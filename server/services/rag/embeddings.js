@@ -162,34 +162,52 @@ function extractAndValidateVector(response, expectedDimensions) {
 
 /**
  * Calls the shared Gemini client to generate an embedding vector for a single text input.
- * Forwards AbortSignal when supported by the underlying Gemini SDK.
+ * Forwards AbortSignal and configured outputDimensionality when supported by the underlying Gemini SDK.
  *
  * @param {object} genAI - Shared Gemini client.
  * @param {string} modelName - Configured embedding model name.
  * @param {string} text - Input text to embed.
  * @param {string} taskType - Gemini embedding task type hint.
  * @param {AbortSignal} signal - Cancellation signal for timeout control.
+ * @param {number | null} [outputDimensionality=null] - Configured output embedding dimensions.
  * @returns {Promise<unknown>} Raw SDK response.
  */
-async function callGeminiEmbed(genAI, modelName, text, taskType, signal) {
+async function callGeminiEmbed(
+  genAI,
+  modelName,
+  text,
+  taskType,
+  signal,
+  outputDimensionality = null
+) {
+  const hasDimensions =
+    typeof outputDimensionality === 'number' &&
+    Number.isInteger(outputDimensionality) &&
+    outputDimensionality > 0;
+
   if (genAI.models && typeof genAI.models.embedContent === 'function') {
+    const config = { taskType, abortSignal: signal };
+    if (hasDimensions) {
+      config.outputDimensionality = outputDimensionality;
+    }
     const request = {
       model: modelName,
       contents: text,
-      config: { taskType, abortSignal: signal },
+      config,
     };
     return genAI.models.embedContent(request);
   }
 
   if (typeof genAI.getGenerativeModel === 'function') {
     const model = genAI.getGenerativeModel({ model: modelName });
-    return model.embedContent(
-      {
-        content: { parts: [{ text }] },
-        taskType,
-      },
-      { signal }
-    );
+    const request = {
+      content: { parts: [{ text }] },
+      taskType,
+    };
+    if (hasDimensions) {
+      request.outputDimensionality = outputDimensionality;
+    }
+    return model.embedContent(request, { signal });
   }
 
   throw new RagError(
@@ -237,7 +255,8 @@ async function embedQuery(question, options = {}) {
         config.embeddingModel,
         trimmedQuestion,
         'RETRIEVAL_QUERY',
-        signal
+        signal,
+        config.embeddingDimensions
       ),
     config.maxRetries,
     config.requestTimeoutMs,
@@ -334,7 +353,8 @@ async function embedChunks(chunks, options = {}) {
           config.embeddingModel,
           text,
           'RETRIEVAL_DOCUMENT',
-          signal
+          signal,
+          config.embeddingDimensions
         ),
       config.maxRetries,
       config.requestTimeoutMs,

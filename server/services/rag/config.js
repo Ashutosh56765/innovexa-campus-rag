@@ -1,6 +1,102 @@
 'use strict';
 
+const fs = require('node:fs');
+const path = require('node:path');
 const { RagError, RAG_ERROR_CODES } = require('./errors');
+
+const ENV_CANDIDATE_PATHS = [
+  path.resolve(__dirname, '../../.env'),
+  path.resolve(__dirname, '../../../.env'),
+];
+
+let standaloneEnvLoaded = false;
+
+/**
+ * Parses a `.env` file content into key/value pairs without requiring external dependencies.
+ *
+ * @param {string} rawContent - Raw `.env` file text.
+ * @returns {Record<string, string>} Parsed environment variables.
+ */
+function parseEnvContent(rawContent) {
+  const result = {};
+  const lines = rawContent.replace(/^\uFEFF/, '').split(/\r?\n/);
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#')) {
+      continue;
+    }
+
+    const line = trimmed.startsWith('export ')
+      ? trimmed.slice(7).trim()
+      : trimmed;
+    const eqIndex = line.indexOf('=');
+    if (eqIndex <= 0) {
+      continue;
+    }
+
+    const key = line.slice(0, eqIndex).trim();
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
+      continue;
+    }
+
+    let value = line.slice(eqIndex + 1).trim();
+    if (
+      value.length >= 2 &&
+      ((value.startsWith('"') && value.endsWith('"')) ||
+        (value.startsWith("'") && value.endsWith("'")))
+    ) {
+      const quote = value[0];
+      value = value.slice(1, -1);
+      if (quote === '"') {
+        value = value
+          .replace(/\\n/g, '\n')
+          .replace(/\\r/g, '\r')
+          .replace(/\\"/g, '"')
+          .replace(/\\\\/g, '\\');
+      }
+    } else {
+      const commentIndex = value.indexOf(' #');
+      if (commentIndex !== -1) {
+        value = value.slice(0, commentIndex).trimEnd();
+      }
+    }
+
+    result[key] = value;
+  }
+
+  return result;
+}
+
+/**
+ * Loads existing `.env` files (`server/.env` and repo root `.env`) once for standalone RAG usage
+ * without modifying `.env` or overwriting already-set `process.env` variables.
+ *
+ * @param {string[]} [candidatePaths] - Optional custom `.env` file paths.
+ * @param {boolean} [force=false] - Force reload (used in tests).
+ */
+function loadStandaloneEnv(candidatePaths = ENV_CANDIDATE_PATHS, force = false) {
+  if (standaloneEnvLoaded && !force) {
+    return;
+  }
+
+  for (const filePath of candidatePaths) {
+    if (!fs.existsSync(filePath)) {
+      continue;
+    }
+    const content = fs.readFileSync(filePath, 'utf8');
+    const parsed = parseEnvContent(content);
+    for (const [key, value] of Object.entries(parsed)) {
+      if (process.env[key] === undefined) {
+        process.env[key] = value;
+      }
+    }
+  }
+
+  if (candidatePaths === ENV_CANDIDATE_PATHS) {
+    standaloneEnvLoaded = true;
+  }
+}
 
 const PLACEHOLDER_VALUES = new Set([
   'your_vector_search_index_name',
@@ -130,6 +226,8 @@ function parseScoreThreshold(rawValue, fallback, settingName) {
  * @returns {object} Validated RAG configuration object.
  */
 function getRagConfig(overrides = {}, options = {}) {
+  loadStandaloneEnv();
+
   const {
     requireGenerationModel = true,
     requireVectorIndex = true,
@@ -248,6 +346,7 @@ module.exports = {
   MAX_REQUEST_TIMEOUT_MS,
   MAX_RETRIES_LIMIT,
   MAX_EMBEDDING_DIMENSIONS,
+  loadStandaloneEnv,
   getRagConfig,
   requireConfiguredString,
 };
