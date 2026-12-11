@@ -1,0 +1,20 @@
+{
+  "name": "innovexa-ai-campus-helpdesk",
+  "version": "0.1.0",
+  "private": true,
+  "description": "INNOVEXA - AI Campus Helpdesk & Document Q&A (RAG) collaborative MERN project",
+  "scripts": {
+    "setup": "echo \"Setup placeholder: initialize client and server dependencies after project structure review.\"",
+    "dev": "echo \"Dev placeholder: start client and server once application modules are implemented.\"",
+    "test": "echo \"Test placeholder: run frontend and backend test suites once tests are implemented.\""
+  },
+  "keywords": [
+    "mern",
+    "rag",
+    "gemini",
+    "mongodb-atlas",
+    "vector-search",
+    "campus-helpdesk"
+  ],
+  "license": "UNLICENSED"
+}
