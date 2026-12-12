@@ -97,14 +97,34 @@ function getGeminiClient(overrides = {}) {
   }
 
   const mod = safeRequireShared('../../config/gemini', 'Shared Gemini client');
-  const client = mod?.genAI || mod;
 
-  const isModernSdk =
-    client &&
-    client.models &&
-    (typeof client.models.embedContent === 'function' ||
-      typeof client.models.generateContent === 'function');
-  const isLegacySdk = client && typeof client.getGenerativeModel === 'function';
+  let client;
+  let isModernSdk = false;
+  let isLegacySdk = false;
+  try {
+    client = mod?.genAI || mod;
+    isModernSdk = Boolean(
+      client &&
+        client.models &&
+        (typeof client.models.embedContent === 'function' ||
+          typeof client.models.generateContent === 'function')
+    );
+    isLegacySdk = Boolean(
+      client && typeof client.getGenerativeModel === 'function'
+    );
+  } catch (err) {
+    if (err instanceof RagError) {
+      throw err;
+    }
+    if (err && err.code === 'GEMINI_CONFIGURATION_ERROR') {
+      throw new RagError(
+        RAG_ERROR_CODES.DEPENDENCY_UNAVAILABLE,
+        'Shared Gemini client is unavailable.',
+        { statusCode: 503 }
+      );
+    }
+    throw err;
+  }
 
   if (!isModernSdk && !isLegacySdk) {
     throw new RagError(
