@@ -1,8 +1,14 @@
 const express = require('express');
 const { z } = require('zod');
 const Document = require('../models/Document');
-const { listDocuments, deleteDocument } = require('../controllers/documentController');
+const {
+  uploadDocument,
+  listDocuments,
+  deleteDocument,
+} = require('../controllers/documentController');
 const { authenticate } = require('../middleware/authMiddleware');
+const { uploadLimiter } = require('../middleware/rateLimitMiddleware');
+const { uploadDocumentFile } = require('../middleware/uploadMiddleware');
 const { objectIdSchema, validateRequest } = require('../middleware/validateMiddleware');
 
 const router = express.Router();
@@ -53,6 +59,37 @@ const listDocumentsQuerySchema = z.strictObject({
 const documentIdParamsSchema = z.strictObject({
   id: objectIdSchema,
 });
+
+const uploadDocumentBodySchema = z.strictObject({
+  documentType: z.preprocess(
+    (val) => (typeof val === 'string' ? val.trim().toLowerCase() : val),
+    z.enum(Document.TYPES, {
+      error: 'documentType must be official or personal.',
+    })
+  ),
+  category: z
+    .preprocess(
+      emptyToUndefined,
+      z.enum(Document.CATEGORIES, {
+        error: 'category must be handbook, exam_schedule, syllabus, circular, or other.',
+      })
+    )
+    .optional()
+    .default('other'),
+  title: z.preprocess(
+    emptyToUndefined,
+    z.string().trim().min(1, 'title cannot be empty.').max(255, 'title cannot exceed 255 characters.').optional()
+  ),
+});
+
+router.post(
+  '/',
+  authenticate,
+  uploadLimiter,
+  uploadDocumentFile,
+  validateRequest({ body: uploadDocumentBodySchema }),
+  uploadDocument
+);
 
 router.get(
   '/',

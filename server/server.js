@@ -14,9 +14,21 @@ async function startServer() {
     if (isShuttingDown) return;
 
     server = app.listen(env.PORT, () => {
+      const addressInfo = server && typeof server.address === 'function' ? server.address() : null;
+      const boundPort =
+        addressInfo && typeof addressInfo === 'object' ? addressInfo.port : env.PORT;
+      const boundHost =
+        addressInfo && typeof addressInfo === 'object' ? addressInfo.address : 'unknown';
+
       console.info(
-        `[Server] INNOVEXA backend listening on port ${env.PORT} (${env.NODE_ENV})`
+        `[Server] INNOVEXA backend listening on ${boundHost}:${boundPort} (${env.NODE_ENV}, listening=${Boolean(server?.listening)})`
       );
+    });
+
+    server.on('error', (err) => {
+      const code = err?.code ? ` (${err.code})` : '';
+      console.error(`[Startup Error] Failed to bind port ${env.PORT}${code}: ${err.message}`);
+      shutdown('serverError', 1);
     });
   } catch (err) {
     console.error(`[Startup Error] ${err.message}`);

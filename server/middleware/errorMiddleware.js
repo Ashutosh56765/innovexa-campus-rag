@@ -3,6 +3,7 @@ const { env } = require('../config/env');
 function sanitizeLogText(value) {
   return String(value || '')
     .replace(/[\r\n\t]+/g, ' ')
+    .replace(/AIza[0-9A-Za-z_-]{20,}/g, '[REDACTED_API_KEY]')
     .replace(/mongodb(\+srv)?:\/\/[^\s]+/gi, '[REDACTED_URI]')
     .replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, 'Bearer [REDACTED_TOKEN]')
     .replace(
@@ -102,9 +103,18 @@ function notFoundHandler(req, res) {
   });
 }
 
+function isTrustedOperationalError(err) {
+  return Boolean(
+    err &&
+      (err.isOperational === true ||
+        err.name === 'RagError' ||
+        err.name === 'DocumentProcessingError')
+  );
+}
+
 /**
  * Centralized Express error handler.
- * Forces INTERNAL_SERVER_ERROR on 500s and never leaks internal driver codes,
+ * Forces INTERNAL_SERVER_ERROR on unexpected 500s and never leaks internal driver codes,
  * stack traces, query strings, env values, or database credentials.
  */
 function errorHandler(err, req, res, next) {
@@ -123,21 +133,26 @@ function errorHandler(err, req, res, next) {
   } else {
     const rawStatus = Number.isInteger(err?.statusCode) ? err.statusCode : 500;
     statusCode = rawStatus >= 400 && rawStatus < 600 ? rawStatus : 500;
-    const isOperationalClientError = statusCode < 500 && err?.isOperational === true;
+    const isOperational = isTrustedOperationalError(err);
+    const hasSafeCode = typeof err?.code === 'string' && err.code.trim().length > 0;
+    const safeOperationalMessage =
+      typeof err?.message === 'string' && err.message.trim().length > 0
+        ? sanitizeLogText(err.message).trim()
+        : '';
 
-    code =
-      statusCode >= 500
-        ? 'INTERNAL_SERVER_ERROR'
-        : isOperationalClientError && typeof err.code === 'string' && err.code.trim()
-          ? err.code.trim()
-          : 'REQUEST_ERROR';
-
-    message =
-      statusCode >= 500
-        ? 'An unexpected server error occurred.'
-        : isOperationalClientError && typeof err.message === 'string' && err.message.trim()
-          ? err.message.trim()
+    if (statusCode < 500) {
+      code = isOperational && hasSafeCode ? err.code.trim() : 'REQUEST_ERROR';
+      message =
+        isOperational && safeOperationalMessage
+          ? safeOperationalMessage
           : 'Request could not be processed.';
+    } else if (isOperational && (statusCode === 502 || statusCode === 503 || statusCode === 504)) {
+      code = hasSafeCode ? err.code.trim() : 'SERVICE_UNAVAILABLE';
+      message = safeOperationalMessage || 'An upstream service error occurred.';
+    } else {
+      code = isOperational && hasSafeCode ? err.code.trim() : 'INTERNAL_SERVER_ERROR';
+      message = 'An unexpected server error occurred.';
+    }
   }
 
   if (env.NODE_ENV !== 'test') {

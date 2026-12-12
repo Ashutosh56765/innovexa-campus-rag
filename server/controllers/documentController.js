@@ -1,9 +1,17 @@
 const mongoose = require('mongoose');
+const { env } = require('../config/env');
 const Document = require('../models/Document');
 const DocumentChunk = require('../models/DocumentChunk');
 const AppError = require('../utils/AppError');
+const { cleanupTempFile, resolveUploadDir } = require('../middleware/uploadMiddleware');
+const { sanitizeDocumentName } = require('../utils/fileValidation');
+const { mapRagError } = require('../utils/ragErrorMapper');
+const docProcessingService = require('../services/documentProcessing');
+const ragService = require('../services/rag');
 
 const STAFF_OR_ADMIN_ROLES = new Set(['admin', 'staff']);
+const EMBED_BATCH_MAX_CHUNKS = 100;
+const EMBED_BATCH_MAX_CHARS = 200000;
 
 function formatDocumentResponse(doc) {
   return {
@@ -83,7 +91,7 @@ async function deleteDocumentAndChunksWithoutTransaction(document) {
 }
 
 async function deleteDocumentAndChunksWithFallback(document) {
-  if (typeof mongoose.startSession !== 'function') {
+  if (typeof mongoose.startSession !== 'function' || mongoose.connection?.readyState !== 1) {
     return deleteDocumentAndChunksWithoutTransaction(document);
   }
 
@@ -129,6 +137,211 @@ async function deleteDocumentAndChunksWithFallback(document) {
     throw err;
   } finally {
     await session.endSession();
+  }
+}
+
+/**
+ * Embeds extracted document chunks in bounded batches matching Member 4's RAG limits.
+ */
+async function generateChunkEmbeddingsInBatches(chunks) {
+  if (!Array.isArray(chunks) || chunks.length === 0) {
+    throw new AppError(422, 'EMPTY_DOCUMENT_TEXT', 'Document produced no indexable chunks.');
+  }
+
+  const allVectors = [];
+  let expectedDim = null;
+  let index = 0;
+
+  while (index < chunks.length) {
+    const batch = [];
+    let batchChars = 0;
+
+    while (index < chunks.length && batch.length < EMBED_BATCH_MAX_CHUNKS) {
+      const text = typeof chunks[index]?.text === 'string' ? chunks[index].text.trim() : '';
+      if (!text) {
+        throw new AppError(422, 'EMPTY_DOCUMENT_TEXT', 'Document contains an empty chunk.');
+      }
+      if (batch.length > 0 && batchChars + text.length > EMBED_BATCH_MAX_CHARS) {
+        break;
+      }
+      batch.push({ content: text });
+      batchChars += text.length;
+      index += 1;
+    }
+
+    const batchVectors = await ragService.embedChunks(batch);
+    if (!Array.isArray(batchVectors) || batchVectors.length !== batch.length) {
+      throw new AppError(502, 'RAG_EMBEDDING_ERROR', 'Embedding service returned an unexpected vector count.');
+    }
+
+    for (const vec of batchVectors) {
+      if (!Array.isArray(vec) || vec.length === 0) {
+        throw new AppError(502, 'RAG_EMBEDDING_ERROR', 'Embedding service returned an invalid vector.');
+      }
+      if (expectedDim === null) {
+        expectedDim = vec.length;
+      } else if (vec.length !== expectedDim) {
+        throw new AppError(502, 'RAG_EMBEDDING_ERROR', 'Embedding dimensions were inconsistent across batches.');
+      }
+      allVectors.push(vec);
+    }
+  }
+
+  return allVectors;
+}
+
+function buildChunkPayloads(createdDoc, chunks, embeddings) {
+  return chunks.map((chunk, idx) =>
+    DocumentChunk.buildFromParent(createdDoc, {
+      pageNumber: chunk.pageNumber ?? null,
+      sectionTitle:
+        typeof chunk.section === 'string' && chunk.section.trim()
+          ? chunk.section.trim()
+          : 'General',
+      chunkIndex: chunk.chunkIndex,
+      content: chunk.text,
+      embedding: embeddings[idx],
+    })
+  );
+}
+
+async function persistDocumentAndChunksWithoutTransaction(documentPayload, chunks, embeddings) {
+  const createdDoc = await Document.create(documentPayload);
+  const chunkPayloads = buildChunkPayloads(createdDoc, chunks, embeddings);
+
+  try {
+    await DocumentChunk.insertMany(chunkPayloads, { ordered: true });
+    return createdDoc;
+  } catch (err) {
+    await DocumentChunk.deleteMany({ documentId: createdDoc._id }).catch(() => {});
+    await Document.deleteOne({ _id: createdDoc._id }).catch(() => {});
+    throw err;
+  }
+}
+
+async function persistDocumentAndChunksWithFallback(documentPayload, chunks, embeddings) {
+  if (typeof mongoose.startSession !== 'function' || mongoose.connection?.readyState !== 1) {
+    return persistDocumentAndChunksWithoutTransaction(documentPayload, chunks, embeddings);
+  }
+
+  const session = await mongoose.startSession();
+  try {
+    session.startTransaction();
+    const [createdDoc] = await Document.create([documentPayload], { session });
+    const chunkPayloads = buildChunkPayloads(createdDoc, chunks, embeddings);
+    await DocumentChunk.insertMany(chunkPayloads, { session, ordered: true });
+    await session.commitTransaction();
+    return createdDoc;
+  } catch (err) {
+    if (typeof session.inTransaction === 'function' && session.inTransaction()) {
+      try {
+        await session.abortTransaction();
+      } catch {
+        // Preserve original error
+      }
+    }
+
+    if (isTransactionUnsupportedError(err)) {
+      return persistDocumentAndChunksWithoutTransaction(documentPayload, chunks, embeddings);
+    }
+
+    throw err;
+  } finally {
+    await session.endSession();
+  }
+}
+
+/**
+ * POST /api/documents
+ * Uploads, validates, extracts, chunks, embeds, and persists an official or personal document.
+ * Guarantees server-assigned ownership, rollback on failure, and temporary file cleanup.
+ */
+async function uploadDocument(req, res, next) {
+  const stagedPath = req.file?.path;
+
+  try {
+    if (!req.user || !mongoose.isValidObjectId(req.user.id)) {
+      return next(new AppError(401, 'UNAUTHORIZED', 'Authentication is required.'));
+    }
+
+    if (!req.file || !stagedPath) {
+      return next(new AppError(400, 'FILE_REQUIRED', 'A document file is required.'));
+    }
+
+    const { documentType, category = 'other', title } = req.body;
+
+    if (documentType === 'official' && !STAFF_OR_ADMIN_ROLES.has(req.user.role)) {
+      return next(
+        new AppError(
+          403,
+          'FORBIDDEN',
+          'Only staff or admin users can upload official documents.'
+        )
+      );
+    }
+
+    const userObjectId = new mongoose.Types.ObjectId(req.user.id);
+    const ownerId = documentType === 'personal' ? userObjectId : null;
+    const normalizedMimeType = String(req.file.mimetype || '')
+      .split(';')[0]
+      .trim()
+      .toLowerCase();
+    const documentName =
+      typeof title === 'string' && title.trim()
+        ? sanitizeDocumentName(title)
+        : req.file.sanitizedDocumentName || sanitizeDocumentName(req.file.originalname);
+
+    const processed = await docProcessingService.processDocument(
+      {
+        filePath: stagedPath,
+        mimeType: normalizedMimeType,
+      },
+      {
+        uploadDir: resolveUploadDir(),
+        maxFileBytes: Math.floor(env.MAX_UPLOAD_SIZE_MB * 1024 * 1024),
+      }
+    );
+
+    const embeddings = await generateChunkEmbeddingsInBatches(processed.chunks);
+
+    const documentPayload = {
+      documentName,
+      category,
+      mimeType: normalizedMimeType,
+      fileSizeBytes: req.file.size,
+      pageCount: processed.pageCount ?? null,
+      chunkCount: processed.chunks.length,
+      status: 'indexed',
+      documentType,
+      ownerId,
+      uploadedBy: userObjectId,
+    };
+
+    const createdDoc = await persistDocumentAndChunksWithFallback(
+      documentPayload,
+      processed.chunks,
+      embeddings
+    );
+
+    return res.status(201).json({
+      success: true,
+      message: 'Document uploaded and indexed successfully.',
+      data: {
+        documentId: String(createdDoc._id),
+        documentName: createdDoc.documentName,
+        documentType: createdDoc.documentType,
+        category: createdDoc.category,
+        pageCount: createdDoc.pageCount ?? null,
+        chunkCount: createdDoc.chunkCount,
+        status: createdDoc.status,
+      },
+    });
+  } catch (err) {
+    return next(mapRagError(err));
+  } finally {
+    if (stagedPath) {
+      await cleanupTempFile(stagedPath).catch(() => {});
+    }
   }
 }
 
@@ -235,6 +448,7 @@ async function deleteDocument(req, res, next) {
 }
 
 module.exports = {
+  uploadDocument,
   listDocuments,
   deleteDocument,
 };

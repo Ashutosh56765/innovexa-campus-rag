@@ -1,6 +1,7 @@
 const mongoose = require('mongoose');
 const User = require('../models/User');
 const AppError = require('../utils/AppError');
+const { mapRagError } = require('../utils/ragErrorMapper');
 
 const RAG_CANDIDATE_MODULES = ['../services/rag', '../services/rag/ragService'];
 
@@ -112,7 +113,7 @@ async function askHelpdeskQuestion(req, res, next) {
       },
     });
   } catch (err) {
-    return next(err);
+    return next(mapRagError(err));
   }
 }
 

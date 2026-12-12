@@ -87,6 +87,10 @@ const envSchema = z.object({
   GEMINI_API_KEY: optionalNonEmptyString(),
   GEMINI_EMBEDDING_MODEL: optionalNonEmptyString(),
   GEMINI_GENERATION_MODEL: optionalNonEmptyString(),
+  GEMINI_EMBEDDING_DIMENSIONS: z.preprocess(
+    emptyToUndefined,
+    z.coerce.number().int().min(1).max(8192).optional()
+  ),
   UPLOAD_DIR: z.preprocess(
     emptyToUndefined,
     z.string().trim().min(1).default('server/uploads')
@@ -94,6 +98,10 @@ const envSchema = z.object({
   MAX_UPLOAD_SIZE_MB: z.preprocess(
     emptyToUndefined,
     z.coerce.number().positive().max(100).default(10)
+  ),
+  MAX_PDF_PAGES: z.preprocess(
+    emptyToUndefined,
+    z.coerce.number().int().min(1).max(5000).optional()
   ),
   JWT_SECRET: z.preprocess(
     emptyToUndefined,

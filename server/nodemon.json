@@ -1,0 +1,8 @@
+{
+  "ignore": [
+    "uploads/*",
+    "services/**/__tests__/*",
+    "*.test.js",
+    ".git"
+  ]
+}

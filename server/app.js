@@ -4,8 +4,13 @@ const helmet = require('helmet');
 const cookieParser = require('cookie-parser');
 const rateLimit = require('express-rate-limit');
 const { env } = require('./config/env');
+const { configureTokenizer } = require('./services/documentProcessing');
+const { countTokens } = require('./utils/tokenCounter');
 const apiRoutes = require('./routes');
 const { notFoundHandler, errorHandler } = require('./middleware/errorMiddleware');
+
+// Wire the shared Gemini token counter once during backend initialization
+configureTokenizer(countTokens);
 
 const app = express();
 
