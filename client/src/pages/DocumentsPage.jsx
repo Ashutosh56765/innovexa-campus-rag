@@ -49,6 +49,7 @@ export default function DocumentsPage({
     loadDocuments,
     clearFeedback,
     uploadDocumentsSequentially,
+    retryDocument,
     removeDocument,
   } = useDocuments();
 
@@ -301,7 +302,9 @@ export default function DocumentsPage({
         pagination={pagination}
         onPageChange={handlePageChange}
         isLoading={isLoading}
+        isUploading={isUploading}
         deletingIds={deletingIds}
+        onRetryDocument={retryDocument}
         onDeleteDocument={removeDocument}
       />
     </div>

@@ -115,6 +115,7 @@ export function DocumentsProvider({ user, children }) {
   });
   const fetchAbortRef = useRef(null);
   const isUploadingRef = useRef(false);
+  const failedRetryFilesRef = useRef(new Map());
   const canUploadOfficial = user?.role === 'staff' || user?.role === 'admin';
 
   const applyLibraryResult = useCallback((result) => {
@@ -314,10 +315,16 @@ export function DocumentsProvider({ user, children }) {
         }
 
         const errMessage = error?.message || `Failed to upload "${safeName}".`;
+        failedRetryFilesRef.current.set(tempId, {
+          file,
+          documentType: resolvedDocType,
+          category,
+          title,
+        });
         setDocuments((prev) =>
           prev.map((item) =>
             item.documentId === tempId
-              ? { ...item, status: 'failed', errorMessage: errMessage }
+              ? { ...item, status: 'failed', canRetry: true, errorMessage: errMessage }
               : item
           )
         );
@@ -481,25 +488,32 @@ export function DocumentsProvider({ user, children }) {
         setIsDemoMode(false);
         const replacementByTempId = new Map();
 
-        pendingEntries.forEach((entry, idx) => {
-          const itemResult = batchResponse.results?.[idx];
-          if (itemResult?.document) {
-            uploadedCount += 1;
-            if (itemResult.document.status === 'indexed') {
-              indexedCount += 1;
+          pendingEntries.forEach((entry, idx) => {
+            const itemResult = batchResponse.results?.[idx];
+            if (itemResult?.document) {
+              uploadedCount += 1;
+              if (itemResult.document.status === 'indexed') {
+                indexedCount += 1;
+              }
+              failedRetryFilesRef.current.delete(entry.tempId);
+              replacementByTempId.set(entry.tempId, itemResult.document);
+            } else {
+              const perFileError =
+                itemResult?.error?.message || `Failed to upload "${entry.row.documentName}".`;
+              runtimeErrors.push(perFileError);
+              failedRetryFilesRef.current.set(entry.tempId, {
+                file: entry.file,
+                documentType: resolvedDocType,
+                category: normalizedCategory,
+              });
+              replacementByTempId.set(entry.tempId, {
+                ...entry.row,
+                status: 'failed',
+                canRetry: true,
+                errorMessage: perFileError,
+              });
             }
-            replacementByTempId.set(entry.tempId, itemResult.document);
-          } else {
-            const perFileError =
-              itemResult?.error?.message || `Failed to upload "${entry.row.documentName}".`;
-            runtimeErrors.push(perFileError);
-            replacementByTempId.set(entry.tempId, {
-              ...entry.row,
-              status: 'failed',
-              errorMessage: perFileError,
-            });
-          }
-        });
+          });
 
         setDocuments((prev) =>
           prev.map((item) => replacementByTempId.get(item.documentId) || item)
@@ -530,9 +544,15 @@ export function DocumentsProvider({ user, children }) {
               error?.message ||
               `Failed to upload "${entry.row.documentName}".`;
             runtimeErrors.push(perFileMsg);
+            failedRetryFilesRef.current.set(entry.tempId, {
+              file: entry.file,
+              documentType: resolvedDocType,
+              category: normalizedCategory,
+            });
             failedByTempId.set(entry.tempId, {
               ...entry.row,
               status: 'failed',
+              canRetry: true,
               errorMessage: perFileMsg,
             });
           });
@@ -602,6 +622,7 @@ export function DocumentsProvider({ user, children }) {
     }
 
     if (doc.status === 'failed') {
+      failedRetryFilesRef.current.delete(doc.documentId);
       setDocuments((prev) => prev.filter((item) => item.documentId !== doc.documentId));
       return true;
     }
@@ -632,6 +653,60 @@ export function DocumentsProvider({ user, children }) {
     }
   }, []);
 
+  const retryDocument = useCallback(async (doc) => {
+    const retryEntry = doc?.documentId ? failedRetryFilesRef.current.get(doc.documentId) : null;
+    if (!retryEntry || isUploadingRef.current) {
+      return false;
+    }
+
+    isUploadingRef.current = true;
+    setIsUploading(true);
+    setDocuments((prev) =>
+      prev.map((item) =>
+        item.documentId === doc.documentId
+          ? { ...item, status: 'uploading', errorMessage: '' }
+          : item
+      )
+    );
+
+    try {
+      const uploadedDoc = await uploadDocumentFile({
+        file: retryEntry.file,
+        documentType: retryEntry.documentType,
+        category: retryEntry.category,
+        title: retryEntry.title,
+      });
+
+      failedRetryFilesRef.current.delete(doc.documentId);
+      setIsDemoMode(false);
+      setDocuments((prev) =>
+        prev.map((item) => (item.documentId === doc.documentId ? uploadedDoc : item))
+      );
+      setFeedback({
+        type: 'success',
+        message:
+          uploadedDoc.status === 'indexed'
+            ? `"${uploadedDoc.documentName}" was uploaded and indexed for Q&A.`
+            : `"${uploadedDoc.documentName}" was uploaded and is currently processing.`,
+      });
+      return true;
+    } catch (error) {
+      const errMessage = error?.message || `Retry failed for "${doc.documentName}".`;
+      setDocuments((prev) =>
+        prev.map((item) =>
+          item.documentId === doc.documentId
+            ? { ...item, status: 'failed', canRetry: true, errorMessage: errMessage }
+            : item
+        )
+      );
+      setFeedback({ type: 'error', message: errMessage });
+      return false;
+    } finally {
+      isUploadingRef.current = false;
+      setIsUploading(false);
+    }
+  }, []);
+
   const value = useMemo(
     () => ({
       documents,
@@ -650,6 +725,7 @@ export function DocumentsProvider({ user, children }) {
       uploadSingleDocument,
       waitForDocumentIndexed,
       uploadDocumentsSequentially,
+      retryDocument,
       removeDocument,
     }),
     [
@@ -669,6 +745,7 @@ export function DocumentsProvider({ user, children }) {
       uploadSingleDocument,
       waitForDocumentIndexed,
       uploadDocumentsSequentially,
+      retryDocument,
       removeDocument,
     ]
   );

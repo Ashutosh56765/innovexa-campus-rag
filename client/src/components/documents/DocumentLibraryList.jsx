@@ -21,7 +21,9 @@ export default function DocumentLibraryList({
   pagination,
   onPageChange,
   isLoading,
+  isUploading = false,
   deletingIds,
+  onRetryDocument,
   onDeleteDocument,
 }) {
   const [pendingDeleteDoc, setPendingDeleteDoc] = useState(null);
@@ -104,6 +106,8 @@ export default function DocumentLibraryList({
                   doc={doc}
                   canDelete
                   isDeleting={deletingIds.includes(doc.documentId)}
+                  isRetryingDisabled={isUploading}
+                  onRetryDocument={onRetryDocument}
                   onRequestDelete={setPendingDeleteDoc}
                 />
               ))}
@@ -153,6 +157,8 @@ export default function DocumentLibraryList({
                   doc={doc}
                   canDelete={canDeleteOfficial && !doc.isDemoPreview}
                   isDeleting={deletingIds.includes(doc.documentId)}
+                  isRetryingDisabled={isUploading}
+                  onRetryDocument={onRetryDocument}
                   onRequestDelete={setPendingDeleteDoc}
                 />
               ))}

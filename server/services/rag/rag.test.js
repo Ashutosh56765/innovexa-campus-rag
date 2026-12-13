@@ -33,8 +33,10 @@ const {
   executeWithRetry,
   MAX_EMBED_TEXT_CHARS,
   MAX_EMBED_BATCH_CHUNKS,
+  MAX_EMBED_SUB_BATCH_CHUNKS,
   MAX_EMBED_BATCH_TOTAL_CHARS,
 } = require('./embeddings');
+const { parseRetryDelayMs, classifyProviderError } = require('./errors');
 
 const VALID_OWNER_ID = '65f1a2b3c4d5e6f7a8b9c0d1';
 const OTHER_OWNER_ID = '65f1a2b3c4d5e6f7a8b9c0d9';
@@ -980,4 +982,156 @@ test('loadStandaloneEnv loads missing keys from .env without overwriting existin
     }
     fs.rmSync(tempDir, { recursive: true, force: true });
   }
+});
+
+test('executeWithRetry retries 429 with jitter & RetryInfo delay, exhausts bounds, and never retries permanent errors', async () => {
+  // 1. Respects RetryInfo delay and succeeds on retry
+  let retryAttempts = 0;
+  const timestamps = [];
+  const recovered = await executeWithRetry(
+    async () => {
+      retryAttempts += 1;
+      timestamps.push(Date.now());
+      if (retryAttempts === 1) {
+        const err = new Error('got status: RESOURCE_EXHAUSTED {"error":{"details":[{"retryDelay":"0.04s"}]}}');
+        err.status = 429;
+        throw err;
+      }
+      return 'ok';
+    },
+    2,
+    500,
+    'embedding',
+    { baseDelayMs: 10, maxBackoffMs: 50, maxProviderDelayMs: 500, randomFn: () => 0.5 }
+  );
+  assert.equal(recovered, 'ok');
+  assert.equal(retryAttempts, 2);
+  assert.ok(timestamps[1] - timestamps[0] >= 30);
+
+  // 2. Retry exhaustion stops after maxRetries and classifies as RATE_LIMIT_ERROR
+  let exhaustedCalls = 0;
+  await assert.rejects(
+    () =>
+      executeWithRetry(
+        async () => {
+          exhaustedCalls += 1;
+          const err = new Error('429 Too Many Requests');
+          err.status = 429;
+          throw err;
+        },
+        2,
+        500,
+        'embedding',
+        { baseDelayMs: 5, maxBackoffMs: 20, randomFn: () => 0.5 }
+      ),
+    (err) => err instanceof RagError && err.code === RAG_ERROR_CODES.RATE_LIMIT_ERROR && err.statusCode === 429
+  );
+  assert.equal(exhaustedCalls, 3);
+
+  // 3. Permanent errors (401 invalid creds, billing quota exhausted, 404 model missing) do NOT retry
+  const permanentCases = [
+    {
+      makeErr: () => Object.assign(new Error('API_KEY_INVALID'), { status: 401 }),
+      expectedCode: RAG_ERROR_CODES.AUTH_ERROR,
+      expectedStatus: 502,
+    },
+    {
+      makeErr: () =>
+        Object.assign(
+          new Error('You exceeded your current quota, please check your plan and billing details.'),
+          { status: 429 }
+        ),
+      expectedCode: RAG_ERROR_CODES.QUOTA_EXHAUSTED,
+      expectedStatus: 429,
+    },
+    {
+      makeErr: () => Object.assign(new Error('Model not found'), { status: 404 }),
+      expectedCode: RAG_ERROR_CODES.EMBEDDING_ERROR,
+      expectedStatus: 502,
+    },
+  ];
+
+  for (const testCase of permanentCases) {
+    let calls = 0;
+    await assert.rejects(
+      () =>
+        executeWithRetry(
+          async () => {
+            calls += 1;
+            throw testCase.makeErr();
+          },
+          3,
+          500,
+          'embedding',
+          { baseDelayMs: 5, maxBackoffMs: 20 }
+        ),
+      (err) =>
+        err instanceof RagError &&
+        err.code === testCase.expectedCode &&
+        err.statusCode === testCase.expectedStatus
+    );
+    assert.equal(calls, 1);
+  }
+
+  // 4. Retry-After header parsing
+  const headerErr = new Error('Rate limited');
+  headerErr.status = 429;
+  headerErr.headers = { 'retry-after': '2' };
+  assert.equal(parseRetryDelayMs(headerErr), 2000);
+  const classifiedHeader = classifyProviderError(headerErr, 'embedding');
+  assert.equal(classifiedHeader.retryable, true);
+  assert.equal(classifiedHeader.retryAfterMs, 2000);
+});
+
+test('embedChunks batches chunks, skips pre-embedded/duplicate chunks, preserves 3072 dims, and limits concurrency', async () => {
+  const apiCalls = [];
+  let inFlight = 0;
+  let maxObservedInFlight = 0;
+
+  const batchGenAI = {
+    models: {
+      async embedContent(req) {
+        inFlight += 1;
+        maxObservedInFlight = Math.max(maxObservedInFlight, inFlight);
+        await new Promise((r) => setTimeout(r, 15));
+        inFlight -= 1;
+        apiCalls.push(req);
+        const items = Array.isArray(req.contents) ? req.contents : [req.contents];
+        return {
+          embeddings: items.map((_txt, idx) => ({
+            values: Array.from({ length: 3072 }, (_, d) => (d === 0 ? idx + 1 : 0.001)),
+          })),
+        };
+      },
+    },
+  };
+
+  // 25 chunks: 1 pre-embedded, 1 duplicate text, 23 unique pending -> 2 batch calls (20 + 3)
+  const chunks = [
+    { content: 'Pre-embedded chunk', embedding: Array(3072).fill(0.25) },
+    { content: 'Duplicate chunk text' },
+    { content: 'Duplicate chunk text' },
+    ...Array.from({ length: 22 }, (_, i) => ({ content: `Unique chunk ${i}` })),
+  ];
+
+  const vectors = await embedChunks(chunks, {
+    config: { ...BASE_CONFIG, embeddingDimensions: 3072 },
+    dependencies: { genAI: batchGenAI },
+  });
+
+  assert.equal(vectors.length, 25);
+  assert.equal(vectors[0][0], 0.25);
+  assert.deepEqual(vectors[1], vectors[2]);
+  assert.equal(vectors[24].length, 3072);
+  assert.equal(apiCalls.length, 2);
+  assert.equal(apiCalls[0].contents.length, MAX_EMBED_SUB_BATCH_CHUNKS);
+  assert.equal(apiCalls[1].contents.length, 3);
+
+  // Concurrent embedQuery calls are bounded by maxConcurrent = 1
+  await Promise.all([
+    embedQuery('q1', { config: { ...BASE_CONFIG, embeddingDimensions: 3072 }, dependencies: { genAI: batchGenAI }, maxConcurrent: 1 }),
+    embedQuery('q2', { config: { ...BASE_CONFIG, embeddingDimensions: 3072 }, dependencies: { genAI: batchGenAI }, maxConcurrent: 1 }),
+    embedQuery('q3', { config: { ...BASE_CONFIG, embeddingDimensions: 3072 }, dependencies: { genAI: batchGenAI }, maxConcurrent: 1 }),
+  ]);
+  assert.equal(maxObservedInFlight, 1);
 });

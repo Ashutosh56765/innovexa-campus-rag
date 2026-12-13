@@ -3,6 +3,7 @@ const AppError = require('./AppError');
 const SAFE_RAG_5XX_MESSAGES = Object.freeze({
   RAG_CONFIGURATION_ERROR: 'AI helpdesk service is not properly configured.',
   RAG_DEPENDENCY_UNAVAILABLE: 'AI helpdesk service dependencies are unavailable.',
+  RAG_AUTH_ERROR: 'AI helpdesk API credentials are invalid or lack permission.',
   RAG_EMBEDDING_ERROR: 'Unable to process embeddings with the AI service.',
   RAG_RETRIEVAL_ERROR: 'Unable to retrieve relevant campus documents.',
   RAG_GENERATION_ERROR: 'Unable to generate an answer from the AI service.',

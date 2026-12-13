@@ -914,6 +914,50 @@ describe('INNOVEXA Backend Integration & Unit Tests', () => {
       assert.equal(body.error.code, 'FORBIDDEN');
     });
 
+    it('preserves succeeded files without creating duplicates when a later file in a batch hits 429 rate limit', async () => {
+      let embedCallCount = 0;
+      const createdDocs = [];
+      mock.method(ragService, 'embedChunks', async (chunks) => {
+        embedCallCount += 1;
+        if (embedCallCount === 2) {
+          throw new ragService.RagError(
+            ragService.RAG_ERROR_CODES.RATE_LIMIT_ERROR,
+            'Gemini embedding request was temporarily rate-limited. Please wait a moment and try again.',
+            { statusCode: 429, retryable: true }
+          );
+        }
+        return chunks.map(() => Array(3072).fill(0.1));
+      });
+      mock.method(Document, 'create', async (doc) => {
+        const created = { ...doc, _id: new mongoose.Types.ObjectId() };
+        createdDocs.push(created);
+        return created;
+      });
+      mock.method(DocumentChunk, 'insertMany', async (chunks) => chunks);
+
+      const form = new FormData();
+      form.append('documentType', 'personal');
+      form.append('files', new Blob(['First valid file content.'], { type: 'text/plain' }), 'first_ok.txt');
+      form.append('files', new Blob(['Second file hits rate limit.'], { type: 'text/plain' }), 'second_429.txt');
+
+      const res = await fetch(`${baseUrl}/api/documents`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${studentToken}` },
+        body: form,
+      });
+
+      assert.equal(res.status, 207);
+      const body = await res.json();
+      assert.equal(body.data.summary.total, 2);
+      assert.equal(body.data.summary.succeeded, 1);
+      assert.equal(body.data.summary.failed, 1);
+      assert.equal(createdDocs.length, 1);
+      assert.equal(body.data.results[0].status, 'indexed');
+      assert.equal(body.data.results[0].document.documentName, 'first_ok.txt');
+      assert.equal(body.data.results[1].status, 'failed');
+      assert.equal(body.data.results[1].error.code, 'RAG_RATE_LIMIT_ERROR');
+    });
+
     it('GET /api/documents enforces ownership filters and DELETE /api/documents/:id blocks cross-user deletion', async () => {
       let capturedFilter = null;
       mock.method(Document, 'find', (filter) => {

@@ -26,6 +26,8 @@ export default function DocumentCard({
   doc,
   canDelete = false,
   isDeleting = false,
+  isRetryingDisabled = false,
+  onRetryDocument,
   onRequestDelete,
 }) {
   const sizeLabel = formatFileSize(doc.fileSizeBytes);
@@ -65,20 +67,33 @@ export default function DocumentCard({
         </div>
       </div>
 
-      {canDelete && onRequestDelete && (
+      {(canDelete && onRequestDelete) || (doc.status === 'failed' && doc.canRetry && onRetryDocument) ? (
         <div className="docs-item-actions">
-          <Button
-            variant="danger-outline"
-            size="sm"
-            onClick={() => onRequestDelete(doc)}
-            disabled={isBusy}
-            aria-label={isDeleting ? `Deleting ${doc.documentName}` : `Delete ${doc.documentName}`}
-          >
-            <TrashIcon />
-            <span>{isDeleting ? 'Deleting...' : 'Delete'}</span>
-          </Button>
+          {doc.status === 'failed' && doc.canRetry && onRetryDocument && (
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => onRetryDocument(doc)}
+              disabled={isBusy || isRetryingDisabled}
+              aria-label={`Retry uploading ${doc.documentName}`}
+            >
+              <span>Retry</span>
+            </Button>
+          )}
+          {canDelete && onRequestDelete && (
+            <Button
+              variant="danger-outline"
+              size="sm"
+              onClick={() => onRequestDelete(doc)}
+              disabled={isBusy}
+              aria-label={isDeleting ? `Deleting ${doc.documentName}` : `Delete ${doc.documentName}`}
+            >
+              <TrashIcon />
+              <span>{isDeleting ? 'Deleting...' : 'Delete'}</span>
+            </Button>
+          )}
         </div>
-      )}
+      ) : null}
     </li>
   );
 }

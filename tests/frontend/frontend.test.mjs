@@ -450,5 +450,18 @@ describe('INNOVEXA Frontend Services & Validation', () => {
     assert.equal(partial.results[0].status, 'indexed');
     assert.equal(partial.results[1].status, 'failed');
     assert.equal(partial.results[1].error.code, 'INVALID_FILE_SIGNATURE');
+
+    // Maps 429 rate-limit, 429 quota-exhausted, and 502 auth error safely
+    for (const [status, code, msg] of [
+      [429, 'RAG_RATE_LIMIT_ERROR', 'Gemini embedding request was temporarily rate-limited. Please wait 5s and try again.'],
+      [429, 'RAG_QUOTA_EXHAUSTED', 'Gemini API quota has been exhausted.'],
+      [502, 'RAG_AUTH_ERROR', 'AI helpdesk API credentials are invalid or lack permission.'],
+    ]) {
+      globalThis.fetch = async () => jsonResponse(status, { error: { code, message: msg } });
+      await assert.rejects(
+        () => uploadDocumentFile({ file: new File(['hello'], 'doc.txt', { type: 'text/plain' }) }),
+        (err) => err instanceof DocumentApiError && err.status === status && err.code === code && err.message === msg
+      );
+    }
   });
 });
