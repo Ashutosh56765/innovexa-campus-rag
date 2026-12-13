@@ -1,19 +1,19 @@
 'use strict';
 
-const { ensureTestEnv, startHttpServer, sendJsonRequest, TEST_IDS } = require('../../fixtures/fixtureBuilder');
+const { ensureTestEnv, startHttpServer, sendJsonRequest, TEST_IDS } = require('../fixtures/fixtureBuilder');
 ensureTestEnv();
 
 const { describe, it, before, after, beforeEach, afterEach, mock } = require('node:test');
 const assert = require('node:assert/strict');
 
-const mongoose = require('../../../server/node_modules/mongoose');
-const jwt = require('../../../server/node_modules/jsonwebtoken');
+const mongoose = require('../../server/node_modules/mongoose');
+const jwt = require('../../server/node_modules/jsonwebtoken');
 
-const app = require('../../../server/app');
-const { env } = require('../../../server/config/env');
-const User = require('../../../server/models/User');
-const { signAccessToken, verifyAccessToken } = require('../../../server/utils/jwt');
-const { requireRole } = require('../../../server/middleware/roleMiddleware');
+const app = require('../../server/app');
+const { env } = require('../../server/config/env');
+const User = require('../../server/models/User');
+const { signAccessToken, verifyAccessToken } = require('../../server/utils/jwt');
+const { requireRole } = require('../../server/middleware/roleMiddleware');
 
 describe('Member 5 Backend API — Health, Auth, JWT & RBAC', () => {
   let serverHandle;

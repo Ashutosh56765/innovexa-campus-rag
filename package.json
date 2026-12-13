@@ -4,9 +4,17 @@
   "private": true,
   "description": "INNOVEXA - AI Campus Helpdesk & Document Q&A (RAG) collaborative MERN project",
   "scripts": {
-    "setup": "echo \"Setup placeholder: initialize client and server dependencies after project structure review.\"",
-    "dev": "echo \"Dev placeholder: start client and server once application modules are implemented.\"",
-    "test": "echo \"Test placeholder: run frontend and backend test suites once tests are implemented.\""
+    "install:all": "npm --prefix server install && npm --prefix client install",
+    "start": "npm --prefix server start",
+    "dev:server": "npm --prefix server run dev",
+    "dev:client": "npm --prefix client run dev",
+    "build": "npm --prefix client run build",
+    "lint": "npm --prefix client run lint",
+    "test:server": "npm --prefix server test",
+    "test:rag": "node --test server/services/rag/rag.test.js tests/rag/ragPipeline.test.js",
+    "test:frontend": "node --test tests/frontend/frontend.test.mjs",
+    "test:integration": "node --test tests/backend/authAndRbac.test.js tests/backend/documentsApi.test.js tests/integration/uploadToChatFlow.test.js",
+    "test": "npm --prefix server test && node --test server/services/rag/rag.test.js tests/rag/ragPipeline.test.js tests/frontend/frontend.test.mjs tests/backend/authAndRbac.test.js tests/backend/documentsApi.test.js tests/integration/uploadToChatFlow.test.js"
   },
   "keywords": [
     "mern",

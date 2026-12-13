@@ -1,6 +1,6 @@
 'use strict';
 
-const { ensureTestEnv, buildUnitVector, TEST_IDS } = require('../../fixtures/fixtureBuilder');
+const { ensureTestEnv, buildUnitVector, TEST_IDS } = require('../fixtures/fixtureBuilder');
 ensureTestEnv();
 
 const { describe, it, afterEach, mock } = require('node:test');
@@ -14,25 +14,25 @@ const {
   MAX_EMBED_SUB_BATCH_CHUNKS,
   MAX_EMBED_SUB_BATCH_CHARS,
   MAX_EMBED_CONCURRENCY,
-} = require('../../../server/services/rag/embeddings');
+} = require('../../server/services/rag/embeddings');
 const {
   RagError,
   RAG_ERROR_CODES,
   parseRetryDelayMs,
   classifyProviderError,
-} = require('../../../server/services/rag/errors');
+} = require('../../server/services/rag/errors');
 const {
   buildVectorSearchFilter,
   isAuthorizedChunk,
   retrieveAuthorizedChunks,
-} = require('../../../server/services/rag/retrieval');
+} = require('../../server/services/rag/retrieval');
 const {
   generateGroundedAnswer,
   INSUFFICIENT_INFORMATION_ANSWER,
-} = require('../../../server/services/rag/generator');
-const { mapRagError } = require('../../../server/utils/ragErrorMapper');
-const { countTokens } = require('../../../server/utils/tokenCounter');
-const { genAI } = require('../../../server/config/gemini');
+} = require('../../server/services/rag/generator');
+const { mapRagError } = require('../../server/utils/ragErrorMapper');
+const { countTokens } = require('../../server/utils/tokenCounter');
+const { genAI } = require('../../server/config/gemini');
 
 const VECTOR_3072 = buildUnitVector(5, 3072);
 
@@ -100,7 +100,7 @@ describe('Member 5 RAG & Gemini Pipeline Verification', () => {
           assert.ok(totalChars <= MAX_EMBED_SUB_BATCH_CHARS);
           apiBatches.push(contents);
           return {
-            embeddings: contents.map((_, idx) => buildUnitVector(idx + 1, 3072)),
+            embeddings: contents.map((_, idx) => ({ values: buildUnitVector(idx + 1, 3072) })),
           };
         },
       },
@@ -266,8 +266,7 @@ describe('Member 5 RAG & Gemini Pipeline Verification', () => {
 
   it('caches live token counts and retries transient 429/5xx safely in tokenCounter', async () => {
     let sdkCalls = 0;
-    const origCount = genAI.models.countTokens;
-    mock.method(genAI.models, 'countTokens', async ({ contents }) => {
+    genAI.models.countTokens = async ({ contents }) => {
       sdkCalls += 1;
       if (sdkCalls === 1) {
         const err = new Error('429 rate limit');
@@ -275,7 +274,7 @@ describe('Member 5 RAG & Gemini Pipeline Verification', () => {
         throw err;
       }
       return { totalTokens: contents.split(/\s+/).length };
-    });
+    };
 
     try {
       const uniqueText = `Member5 unique cached token text ${Date.now()}`;
@@ -285,7 +284,7 @@ describe('Member 5 RAG & Gemini Pipeline Verification', () => {
       assert.equal(second, 6);
       assert.equal(sdkCalls, 2); // 1 transient 429 + 1 success, then cached hit!
     } finally {
-      genAI.models.countTokens = origCount;
+      delete genAI.models.countTokens;
     }
 
     // Permanent 400 API key invalid error maps cleanly without leaking details

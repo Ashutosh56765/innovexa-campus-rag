@@ -11,21 +11,25 @@ const {
   buildUnitVector,
   TEST_IDS,
   deterministicObjectId,
-} = require('../../fixtures/fixtureBuilder');
+} = require('../fixtures/fixtureBuilder');
 ensureTestEnv();
 
 const { describe, it, before, after, afterEach, mock } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 
-const mongoose = require('../../../server/node_modules/mongoose');
-const app = require('../../../server/app');
-const Document = require('../../../server/models/Document');
-const DocumentChunk = require('../../../server/models/DocumentChunk');
-const { signAccessToken } = require('../../../server/utils/jwt');
-const { resolveUploadDir } = require('../../../server/middleware/uploadMiddleware');
-const { resolveTokenizer } = require('../../../server/services/documentProcessing/tokenizerAdapter');
-const ragService = require('../../../server/services/rag');
+const mongoose = require('../../server/node_modules/mongoose');
+const app = require('../../server/app');
+const Document = require('../../server/models/Document');
+const DocumentChunk = require('../../server/models/DocumentChunk');
+const { signAccessToken } = require('../../server/utils/jwt');
+const { resolveUploadDir } = require('../../server/middleware/uploadMiddleware');
+const {
+  configureTokenizer,
+  resetTokenizer,
+  resolveTokenizer,
+} = require('../../server/services/documentProcessing/tokenizerAdapter');
+const ragService = require('../../server/services/rag');
 
 describe('Member 5 Backend API — Documents Upload, Listing, Ownership & Deletion', () => {
   let serverHandle;
@@ -35,8 +39,14 @@ describe('Member 5 Backend API — Documents Upload, Listing, Ownership & Deleti
   let staffToken;
   let adminToken;
   let uploadDir;
+  let originalTokenizer = null;
 
   before(async () => {
+    try {
+      originalTokenizer = resolveTokenizer();
+    } catch {
+      originalTokenizer = null;
+    }
     uploadDir = resolveUploadDir();
     studentToken = signAccessToken({ id: TEST_IDS.studentA, role: 'student' });
     otherStudentToken = signAccessToken({ id: TEST_IDS.studentB, role: 'student' });
@@ -52,12 +62,17 @@ describe('Member 5 Backend API — Documents Upload, Listing, Ownership & Deleti
 
   afterEach(() => {
     mock.restoreAll();
+    if (originalTokenizer) {
+      configureTokenizer(originalTokenizer);
+    } else {
+      resetTokenizer();
+    }
     const leftover = fs.readdirSync(uploadDir).filter((name) => name !== '.gitkeep');
     assert.deepEqual(leftover, [], `Expected clean upload staging dir, found: ${leftover.join(', ')}`);
   });
 
   function mockEmbeddingAndPersistence(store) {
-    mock.method(resolveTokenizer(), 'countTokens', async (text) => Math.max(1, String(text).split(/\s+/).length));
+    configureTokenizer(async (text) => Math.max(1, String(text).split(/\s+/).length));
     mock.method(ragService, 'embedChunks', async (chunks) =>
       chunks.map((_, idx) => buildUnitVector(idx + 1, 3072))
     );
@@ -72,7 +87,8 @@ describe('Member 5 Backend API — Documents Upload, Listing, Ownership & Deleti
     }));
 
     mock.method(Document, 'create', async (docs) => {
-      const payload = Array.isArray(docs) ? docs[0] : docs;
+      const isArrayCall = Array.isArray(docs);
+      const payload = isArrayCall ? docs[0] : docs;
       const docInstance = new Document(payload);
       await docInstance.validate();
       const record = {
@@ -82,8 +98,11 @@ describe('Member 5 Backend API — Documents Upload, Listing, Ownership & Deleti
         updatedAt: new Date('2026-12-10T10:00:00.000Z'),
       };
       store.documents.push(record);
-      return [record];
+      return isArrayCall ? [record] : record;
     });
+
+    mock.method(DocumentChunk, 'deleteMany', async () => ({ deletedCount: 0 }));
+    mock.method(Document, 'deleteOne', async () => ({ deletedCount: 0 }));
 
     mock.method(DocumentChunk, 'insertMany', async (chunkDocs) => {
       const validated = [];
@@ -300,7 +319,8 @@ describe('Member 5 Backend API — Documents Upload, Listing, Ownership & Deleti
     // Chunk persistence failure triggers rollback of orphaned Document
     mock.restoreAll();
     const docDeletes = [];
-    mock.method(resolveTokenizer(), 'countTokens', async () => 5);
+    const chunkDeletes = [];
+    configureTokenizer(async () => 5);
     mock.method(ragService, 'embedChunks', async (chunks) => chunks.map(() => buildUnitVector(2, 3072)));
     mock.method(mongoose, 'startSession', async () => ({
       startTransaction() {},
@@ -311,15 +331,27 @@ describe('Member 5 Backend API — Documents Upload, Listing, Ownership & Deleti
       async abortTransaction() {},
       async endSession() {},
     }));
-    mock.method(Document, 'create', async (docs) => [
-      { ...docs[0], _id: deterministicObjectId('rollback-doc'), uploadedAt: new Date(), updatedAt: new Date() },
-    ]);
+    mock.method(Document, 'create', async (docs) => {
+      const isArrayCall = Array.isArray(docs);
+      const payload = isArrayCall ? docs[0] : docs;
+      const record = {
+        ...payload,
+        _id: deterministicObjectId('rollback-doc'),
+        uploadedAt: new Date(),
+        updatedAt: new Date(),
+      };
+      return isArrayCall ? [record] : record;
+    });
     mock.method(DocumentChunk, 'insertMany', async () => {
       throw new Error('Simulated chunk write error');
     });
-    mock.method(Document, 'findByIdAndDelete', async (id) => {
-      docDeletes.push(String(id));
-      return { _id: id };
+    mock.method(DocumentChunk, 'deleteMany', async (q) => {
+      chunkDeletes.push(String(q.documentId));
+      return { deletedCount: 0 };
+    });
+    mock.method(Document, 'deleteOne', async (q) => {
+      docDeletes.push(String(q._id));
+      return { deletedCount: 1 };
     });
 
     const rollbackRes = await sendMultipartRequest(baseUrl, '/api/documents', {
@@ -329,6 +361,7 @@ describe('Member 5 Backend API — Documents Upload, Listing, Ownership & Deleti
       files: [{ fieldName: 'file', filename: 'rollback.txt', mimeType: 'text/plain', buffer: buildTxtFixture('Rollback text') }],
     });
     assert.equal(rollbackRes.status, 500);
+    assert.deepEqual(chunkDeletes, [deterministicObjectId('rollback-doc')]);
     assert.deepEqual(docDeletes, [deterministicObjectId('rollback-doc')]);
   });
 
@@ -416,7 +449,7 @@ describe('Member 5 Backend API — Documents Upload, Listing, Ownership & Deleti
       token: studentToken,
     });
     assert.equal(invalidId.status, 400);
-    assert.equal(invalidId.json.error.code, 'INVALID_ID');
+    assert.equal(invalidId.json.error.code, 'VALIDATION_ERROR');
 
     // Cross-user student delete -> 403
     const crossDelete = await sendJsonRequest(baseUrl, `/api/documents/${TEST_IDS.docPersonalA1}`, {

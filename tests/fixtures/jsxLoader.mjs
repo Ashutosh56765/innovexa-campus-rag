@@ -2,11 +2,11 @@ import fs from 'node:fs';
 import { registerHooks } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { transformWithOxc } from '../../client/node_modules/vite/dist/node/index.js';
+import { transformWithOxc } from '../client/node_modules/vite/dist/node/index.js';
 
 const CLIENT_NODE_MODULES = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
-  '../../client/node_modules'
+  '../client/node_modules'
 );
 
 let hooksRegistered = false;

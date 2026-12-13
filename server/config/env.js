@@ -110,6 +110,14 @@ const envSchema = z.object({
       .refine((val) => val.trim().length >= 32, {
         message: 'JWT_SECRET must be at least 32 characters long',
       })
+      .refine(
+        (val) =>
+          ![
+            'replace_with_a_random_secret_of_at_least_32_characters',
+            'your_jwt_secret_here',
+          ].includes(val.trim()),
+        { message: 'JWT_SECRET must not use a documentation placeholder value' }
+      )
       .optional()
   ),
   JWT_EXPIRES_IN: z.preprocess(

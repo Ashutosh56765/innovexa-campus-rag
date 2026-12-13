@@ -9,29 +9,39 @@ const {
   buildTxtFixture,
   buildUnitVector,
   TEST_IDS,
-} = require('../../fixtures/fixtureBuilder');
+} = require('../fixtures/fixtureBuilder');
 ensureTestEnv();
 
 const { describe, it, before, after, afterEach, mock } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 
-const mongoose = require('../../../server/node_modules/mongoose');
-const app = require('../../../server/app');
-const User = require('../../../server/models/User');
-const Document = require('../../../server/models/Document');
-const DocumentChunk = require('../../../server/models/DocumentChunk');
-const { genAI } = require('../../../server/config/gemini');
-const { resolveUploadDir } = require('../../../server/middleware/uploadMiddleware');
-const { resolveTokenizer } = require('../../../server/services/documentProcessing/tokenizerAdapter');
-const { RagError, RAG_ERROR_CODES } = require('../../../server/services/rag');
+const mongoose = require('../../server/node_modules/mongoose');
+const app = require('../../server/app');
+const User = require('../../server/models/User');
+const Document = require('../../server/models/Document');
+const DocumentChunk = require('../../server/models/DocumentChunk');
+const { genAI } = require('../../server/config/gemini');
+const { resolveUploadDir } = require('../../server/middleware/uploadMiddleware');
+const {
+  configureTokenizer,
+  resetTokenizer,
+  resolveTokenizer,
+} = require('../../server/services/documentProcessing/tokenizerAdapter');
+const { RagError, RAG_ERROR_CODES } = require('../../server/services/rag');
 
 describe('Member 5 Integration — Upload -> Ownership Listing -> Isolated Chat Citations -> Retry -> Delete', () => {
   let serverHandle;
   let baseUrl;
   let uploadDir;
+  let originalTokenizer = null;
 
   before(async () => {
+    try {
+      originalTokenizer = resolveTokenizer();
+    } catch {
+      originalTokenizer = null;
+    }
     uploadDir = resolveUploadDir();
     serverHandle = await startHttpServer(app);
     baseUrl = serverHandle.baseUrl;
@@ -43,6 +53,13 @@ describe('Member 5 Integration — Upload -> Ownership Listing -> Isolated Chat 
 
   afterEach(() => {
     mock.restoreAll();
+    delete genAI.models.embedContent;
+    delete genAI.models.generateContent;
+    if (originalTokenizer) {
+      configureTokenizer(originalTokenizer);
+    } else {
+      resetTokenizer();
+    }
     const leftover = fs.readdirSync(uploadDir).filter((f) => f !== '.gitkeep');
     assert.deepEqual(leftover, []);
   });
@@ -104,7 +121,8 @@ describe('Member 5 Integration — Upload -> Ownership Listing -> Isolated Chat 
     }));
 
     mock.method(Document, 'create', async (docs) => {
-      const item = Array.isArray(docs) ? docs[0] : docs;
+      const isArrayCall = Array.isArray(docs);
+      const item = isArrayCall ? docs[0] : docs;
       const model = new Document(item);
       await model.validate();
       const saved = {
@@ -114,7 +132,13 @@ describe('Member 5 Integration — Upload -> Ownership Listing -> Isolated Chat 
         updatedAt: new Date(),
       };
       db.documents.push(saved);
-      return [saved];
+      return isArrayCall ? [saved] : saved;
+    });
+
+    mock.method(Document, 'deleteOne', async (q) => {
+      const idx = db.documents.findIndex((d) => String(d._id) === String(q._id));
+      if (idx !== -1) db.documents.splice(idx, 1);
+      return { deletedCount: idx !== -1 ? 1 : 0 };
     });
 
     mock.method(DocumentChunk, 'insertMany', async (chunkDocs) => {
@@ -188,9 +212,9 @@ describe('Member 5 Integration — Upload -> Ownership Listing -> Isolated Chat 
 
     // Stateful Gemini & Vector Search mocks honoring $vectorSearch ownership pre-filter
     let failSecondBatchFileWith429 = false;
-    mock.method(resolveTokenizer(), 'countTokens', async (text) => Math.max(1, String(text).split(/\s+/).length));
+    configureTokenizer(async (text) => Math.max(1, String(text).split(/\s+/).length));
 
-    mock.method(genAI.models, 'embedContent', async ({ contents }) => {
+    genAI.models.embedContent = async ({ contents }) => {
       const list = Array.isArray(contents) ? contents : [contents];
       if (failSecondBatchFileWith429 && list.some((t) => t.includes('RETRY_ME_429'))) {
         const rateErr = new RagError(
@@ -201,11 +225,11 @@ describe('Member 5 Integration — Upload -> Ownership Listing -> Isolated Chat 
         throw rateErr;
       }
       return {
-        embeddings: list.map((_, idx) => buildUnitVector(idx + 10, 3072)),
+        embeddings: list.map((_, idx) => ({ values: buildUnitVector(idx + 10, 3072) })),
       };
-    });
+    };
 
-    mock.method(genAI.models, 'generateContent', async ({ contents }) => {
+    genAI.models.generateContent = async ({ contents }) => {
       const hasSecretPersonal = String(contents).includes('ALICE_SECRET_STUDY_NOTE');
       return {
         text: JSON.stringify({
@@ -216,7 +240,7 @@ describe('Member 5 Integration — Upload -> Ownership Listing -> Isolated Chat 
           usedSources: [1],
         }),
       };
-    });
+    };
 
     mock.method(DocumentChunk, 'aggregate', async (pipeline) => {
       const vs = pipeline[0].$vectorSearch;
@@ -329,7 +353,7 @@ describe('Member 5 Integration — Upload -> Ownership Listing -> Isolated Chat 
     const bobList = await sendJsonRequest(baseUrl, '/api/documents', { token: bobToken });
     assert.equal(bobList.status, 200);
     assert.equal(bobList.json.data.documents.length, 1);
-    assert.equal(bobList.json.data.documents[0].documentId, officialDocId);
+    assert.equal(bobList.json.data.documents[0].id, officialDocId);
 
     // 6. Chat grounding & cross-user RAG isolation
     const aliceChat = await sendJsonRequest(baseUrl, '/api/chat', {
