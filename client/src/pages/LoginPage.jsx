@@ -13,7 +13,7 @@ export default function LoginPage({ onSwitchToRegister }) {
   const [formValues, setFormValues] = useState({
     email: '',
     password: '',
-    rememberMe: false,
+    rememberMe: true,
   });
   const [errors, setErrors] = useState({});
   const [touched, setTouched] = useState({});
@@ -144,7 +144,7 @@ export default function LoginPage({ onSwitchToRegister }) {
               onChange={handleFieldChange('rememberMe')}
               disabled={isSubmitting}
             />
-            <span>Remember me</span>
+            <span>Keep me signed in (this browser session)</span>
           </label>
 
           <button

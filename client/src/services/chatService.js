@@ -64,9 +64,9 @@ export async function sendChatQuestion({ question, filters = {}, signal }) {
     filters: buildFilterPayload(filters),
   };
 
-  let data;
+  let response;
   try {
-    data = await apiRequest('/chat', {
+    response = await apiRequest('/chat', {
       method: 'POST',
       body: payload,
       signal,
@@ -89,6 +89,11 @@ export async function sendChatQuestion({ question, filters = {}, signal }) {
       isServiceUnavailable: Boolean(error?.isServiceUnavailable || error?.status === 503),
     });
   }
+
+  const data =
+    response && typeof response === 'object' && response.data && typeof response.data === 'object'
+      ? response.data
+      : response;
 
   if (!data || typeof data.answer !== 'string') {
     throw new ChatApiError('The helpdesk API returned an unexpected response format.', {

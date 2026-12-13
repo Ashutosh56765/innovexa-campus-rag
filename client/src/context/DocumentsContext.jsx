@@ -7,6 +7,7 @@ import {
   deleteDocumentById,
   fetchDocuments,
   uploadDocumentFile,
+  uploadDocumentFiles,
 } from '../services/documentService';
 import {
   getFileTypeLabel,
@@ -106,8 +107,15 @@ export function DocumentsProvider({ user, children }) {
   const [deletingIds, setDeletingIds] = useState([]);
   const [isDemoMode, setIsDemoMode] = useState(false);
   const [feedback, setFeedback] = useState(null);
+  const [activeQuery, setActiveQuery] = useState({
+    documentType: 'all',
+    category: 'all',
+    page: 1,
+    limit: 100,
+  });
   const fetchAbortRef = useRef(null);
   const isUploadingRef = useRef(false);
+  const canUploadOfficial = user?.role === 'staff' || user?.role === 'admin';
 
   const applyLibraryResult = useCallback((result) => {
     if (!result || result.aborted) {
@@ -135,7 +143,8 @@ export function DocumentsProvider({ user, children }) {
   }, []);
 
   const loadDocuments = useCallback(
-    async ({ documentType, category, page, limit } = {}) => {
+    async ({ documentType = 'all', category = 'all', page = 1, limit = 20 } = {}) => {
+      setActiveQuery({ documentType, category, page, limit });
       fetchAbortRef.current?.abort();
       const controller = new AbortController();
       fetchAbortRef.current = controller;
@@ -157,10 +166,11 @@ export function DocumentsProvider({ user, children }) {
   );
 
   useEffect(() => {
+    const initialQuery = { documentType: 'all', category: 'all', page: 1, limit: 100 };
     const controller = new AbortController();
     fetchAbortRef.current = controller;
 
-    resolveDocumentLibrary({ signal: controller.signal }).then((result) => {
+    resolveDocumentLibrary({ ...initialQuery, signal: controller.signal }).then((result) => {
       if (fetchAbortRef.current === controller) {
         fetchAbortRef.current = null;
       }
@@ -170,7 +180,7 @@ export function DocumentsProvider({ user, children }) {
     return () => {
       controller.abort();
     };
-  }, [applyLibraryResult]);
+  }, [applyLibraryResult, user?.id]);
 
   const clearFeedback = useCallback(() => {
     setFeedback(null);
@@ -184,7 +194,11 @@ export function DocumentsProvider({ user, children }) {
     const maxAttempts = 5;
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
       await delayWithSignal(1200, signal);
-      const result = await fetchDocuments({ documentType: 'personal', limit: 50, signal });
+      const result = await fetchDocuments({
+        documentType: uploadedDoc.documentType || 'personal',
+        limit: 100,
+        signal,
+      });
       const latest = result.documents.find(
         (item) => item.documentId === uploadedDoc.documentId
       );
@@ -211,7 +225,10 @@ export function DocumentsProvider({ user, children }) {
   }, []);
 
   const uploadSingleDocument = useCallback(
-    async (file, { category = 'other', title, suppressFeedback = false, signal } = {}) => {
+    async (
+      file,
+      { documentType = 'personal', category = 'other', title, suppressFeedback = false, signal } = {}
+    ) => {
       const validation = validateDocumentFile(file);
       if (!validation.isValid) {
         if (!suppressFeedback) {
@@ -220,13 +237,15 @@ export function DocumentsProvider({ user, children }) {
         return { ok: false, isDemo: false, error: validation.error, document: null };
       }
 
+      const resolvedDocType =
+        canUploadOfficial && documentType === 'official' ? 'official' : 'personal';
       const tempId = createTempDocumentId();
       const safeName = sanitizeDisplayFilename(file.name);
       const pendingDoc = {
         documentId: tempId,
         documentName: safeName,
         title: title?.trim() || safeName,
-        documentType: 'personal',
+        documentType: resolvedDocType,
         category: category && category !== 'all' ? category : 'other',
         mimeType: file.type || '',
         fileTypeLabel: getFileTypeLabel(safeName, file.type),
@@ -244,7 +263,7 @@ export function DocumentsProvider({ user, children }) {
       try {
         const uploadedDoc = await uploadDocumentFile({
           file,
-          documentType: 'personal',
+          documentType: resolvedDocType,
           category,
           title,
           signal,
@@ -258,7 +277,10 @@ export function DocumentsProvider({ user, children }) {
         if (!suppressFeedback) {
           setFeedback({
             type: 'success',
-            message: `"${uploadedDoc.documentName}" was uploaded and indexed for Q&A.`,
+            message:
+              uploadedDoc.status === 'indexed'
+                ? `"${uploadedDoc.documentName}" was uploaded and indexed for Q&A.`
+                : `"${uploadedDoc.documentName}" was uploaded and is currently processing.`,
           });
         }
 
@@ -307,16 +329,28 @@ export function DocumentsProvider({ user, children }) {
         return { ok: false, isDemo: false, error: errMessage, document: null };
       }
     },
-    []
+    [canUploadOfficial]
   );
 
   const uploadDocumentsSequentially = useCallback(
-    async (fileList, { category = 'other' } = {}) => {
+    async (fileList, { documentType = 'personal', category = 'other' } = {}) => {
       if (isUploadingRef.current) {
         return { uploadedCount: 0, demoCount: 0, errors: ['An upload batch is already in progress.'] };
       }
 
-      const { validFiles, errors: validationErrors } = validateDocumentBatch(fileList);
+      const {
+        validFiles,
+        rejectedFiles = [],
+        errors: validationErrors,
+        exceedsMaxFiles,
+      } = validateDocumentBatch(fileList);
+
+      if (exceedsMaxFiles) {
+        const message =
+          validationErrors[0] || 'You can upload a maximum of 10 files per upload.';
+        setFeedback({ type: 'error', message });
+        return { uploadedCount: 0, demoCount: 0, errors: validationErrors };
+      }
 
       if (validFiles.length === 0) {
         const message =
@@ -325,33 +359,187 @@ export function DocumentsProvider({ user, children }) {
         return { uploadedCount: 0, demoCount: 0, errors: validationErrors };
       }
 
-      isUploadingRef.current = true;
-      setIsUploading(true);
-      let uploadedCount = 0;
-      let demoCount = 0;
-      const runtimeErrors = [...validationErrors];
+      const resolvedDocType =
+        canUploadOfficial && documentType === 'official' ? 'official' : 'personal';
+      const normalizedCategory = category && category !== 'all' ? category : 'other';
 
-      try {
-        for (let index = 0; index < validFiles.length; index += 1) {
-          const file = validFiles[index];
-          setUploadProgress({
-            current: index + 1,
-            total: validFiles.length,
-            fileName: sanitizeDisplayFilename(file.name),
-          });
+      if (validFiles.length === 1 && rejectedFiles.length === 0) {
+        isUploadingRef.current = true;
+        setIsUploading(true);
+        setUploadProgress({
+          current: 1,
+          total: 1,
+          fileName: sanitizeDisplayFilename(validFiles[0].name),
+        });
 
-          const result = await uploadSingleDocument(file, {
-            category,
+        try {
+          const result = await uploadSingleDocument(validFiles[0], {
+            documentType: resolvedDocType,
+            category: normalizedCategory,
             suppressFeedback: true,
           });
 
           if (result.ok) {
-            uploadedCount += 1;
-          } else if (result.isDemo) {
-            demoCount += 1;
-          } else if (result.error) {
-            runtimeErrors.push(result.error);
+            setFeedback({
+              type: 'success',
+              message:
+                result.document?.status === 'indexed'
+                  ? '1 document uploaded and indexed for AI Q&A.'
+                  : '1 document uploaded and queued for indexing.',
+            });
+            return { uploadedCount: 1, demoCount: 0, errors: [] };
           }
+          if (result.isDemo) {
+            setFeedback({
+              type: 'warning',
+              message: `Demo Mode: Backend /api/documents is unavailable. 1 file added as local preview only and was NOT uploaded or indexed.`,
+            });
+            return { uploadedCount: 0, demoCount: 1, errors: [] };
+          }
+          const errMsg = result.error || 'Failed to upload document.';
+          setFeedback({ type: 'error', message: errMsg });
+          return { uploadedCount: 0, demoCount: 0, errors: [errMsg] };
+        } finally {
+          isUploadingRef.current = false;
+          setIsUploading(false);
+          setUploadProgress(null);
+        }
+      }
+
+      isUploadingRef.current = true;
+      setIsUploading(true);
+
+      const pendingEntries = validFiles.map((file) => {
+        const safeName = sanitizeDisplayFilename(file.name);
+        return {
+          tempId: createTempDocumentId(),
+          file,
+          row: {
+            documentId: '',
+            documentName: safeName,
+            title: safeName,
+            documentType: resolvedDocType,
+            category: normalizedCategory,
+            mimeType: file.type || '',
+            fileTypeLabel: getFileTypeLabel(safeName, file.type),
+            fileSizeBytes: file.size,
+            pageCount: null,
+            chunkCount: null,
+            status: 'uploading',
+            uploadedAt: new Date().toISOString(),
+            isDemo: false,
+            isDemoPreview: false,
+          },
+        };
+      });
+      for (const entry of pendingEntries) {
+        entry.row.documentId = entry.tempId;
+      }
+
+      const rejectedRows = rejectedFiles.map((rej) => ({
+        documentId: createTempDocumentId(),
+        documentName: rej.fileName,
+        title: rej.fileName,
+        documentType: resolvedDocType,
+        category: normalizedCategory,
+        mimeType: rej.file?.type || '',
+        fileTypeLabel: getFileTypeLabel(rej.fileName, rej.file?.type),
+        fileSizeBytes: rej.file?.size ?? null,
+        pageCount: null,
+        chunkCount: null,
+        status: 'failed',
+        errorMessage: rej.error,
+        uploadedAt: new Date().toISOString(),
+        isDemo: false,
+        isDemoPreview: false,
+      }));
+
+      setDocuments((prev) => [
+        ...pendingEntries.map((e) => e.row),
+        ...rejectedRows,
+        ...prev,
+      ]);
+
+      setUploadProgress({
+        current: validFiles.length,
+        total: validFiles.length,
+        fileName: `${validFiles.length} document(s)`,
+      });
+
+      let uploadedCount = 0;
+      let indexedCount = 0;
+      let demoCount = 0;
+      const runtimeErrors = [...validationErrors];
+
+      try {
+        const batchResponse = await uploadDocumentFiles({
+          files: validFiles,
+          documentType: resolvedDocType,
+          category: normalizedCategory,
+        });
+
+        setIsDemoMode(false);
+        const replacementByTempId = new Map();
+
+        pendingEntries.forEach((entry, idx) => {
+          const itemResult = batchResponse.results?.[idx];
+          if (itemResult?.document) {
+            uploadedCount += 1;
+            if (itemResult.document.status === 'indexed') {
+              indexedCount += 1;
+            }
+            replacementByTempId.set(entry.tempId, itemResult.document);
+          } else {
+            const perFileError =
+              itemResult?.error?.message || `Failed to upload "${entry.row.documentName}".`;
+            runtimeErrors.push(perFileError);
+            replacementByTempId.set(entry.tempId, {
+              ...entry.row,
+              status: 'failed',
+              errorMessage: perFileError,
+            });
+          }
+        });
+
+        setDocuments((prev) =>
+          prev.map((item) => replacementByTempId.get(item.documentId) || item)
+        );
+      } catch (error) {
+        if (error?.isNetworkError) {
+          setIsDemoMode(true);
+          const demoByTempId = new Map();
+          for (const entry of pendingEntries) {
+            demoCount += 1;
+            demoByTempId.set(
+              entry.tempId,
+              createDemoPreviewDocument({ file: entry.file, category: normalizedCategory })
+            );
+          }
+          setDocuments((prev) =>
+            prev.map((item) => demoByTempId.get(item.documentId) || item)
+          );
+        } else {
+          const serverResults = Array.isArray(error?.details?.results)
+            ? error.details.results
+            : null;
+          const failedByTempId = new Map();
+
+          pendingEntries.forEach((entry, idx) => {
+            const perFileMsg =
+              serverResults?.[idx]?.error?.message ||
+              error?.message ||
+              `Failed to upload "${entry.row.documentName}".`;
+            runtimeErrors.push(perFileMsg);
+            failedByTempId.set(entry.tempId, {
+              ...entry.row,
+              status: 'failed',
+              errorMessage: perFileMsg,
+            });
+          });
+
+          setDocuments((prev) =>
+            prev.map((item) => failedByTempId.get(item.documentId) || item)
+          );
         }
       } finally {
         isUploadingRef.current = false;
@@ -377,18 +565,18 @@ export function DocumentsProvider({ user, children }) {
           message: runtimeErrors[0],
         });
       } else if (uploadedCount > 0) {
+        const allIndexed = indexedCount === uploadedCount;
         setFeedback({
           type: 'success',
-          message:
-            uploadedCount === 1
-              ? '1 document uploaded and ready for AI Q&A.'
-              : `${uploadedCount} documents uploaded sequentially and ready for AI Q&A.`,
+          message: allIndexed
+            ? `${uploadedCount} documents uploaded and indexed for AI Q&A.`
+            : `${uploadedCount} documents uploaded (${indexedCount} indexed).`,
         });
       }
 
       return { uploadedCount, demoCount, errors: runtimeErrors };
     },
-    [uploadSingleDocument]
+    [canUploadOfficial, uploadSingleDocument]
   );
 
   const removeDocument = useCallback(async (doc) => {
@@ -448,7 +636,9 @@ export function DocumentsProvider({ user, children }) {
     () => ({
       documents,
       pagination,
+      activeQuery,
       userRole: user?.role || 'student',
+      canUploadOfficial,
       isLoading,
       isUploading,
       uploadProgress,
@@ -465,7 +655,9 @@ export function DocumentsProvider({ user, children }) {
     [
       documents,
       pagination,
+      activeQuery,
       user?.role,
+      canUploadOfficial,
       isLoading,
       isUploading,
       uploadProgress,

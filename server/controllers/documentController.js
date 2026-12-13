@@ -6,6 +6,7 @@ const AppError = require('../utils/AppError');
 const { cleanupTempFile, resolveUploadDir } = require('../middleware/uploadMiddleware');
 const { sanitizeDocumentName } = require('../utils/fileValidation');
 const { mapRagError } = require('../utils/ragErrorMapper');
+const { toSafeClientError } = require('../middleware/errorMiddleware');
 const docProcessingService = require('../services/documentProcessing');
 const ragService = require('../services/rag');
 
@@ -251,45 +252,40 @@ async function persistDocumentAndChunksWithFallback(documentPayload, chunks, emb
   }
 }
 
-/**
- * POST /api/documents
- * Uploads, validates, extracts, chunks, embeds, and persists an official or personal document.
- * Guarantees server-assigned ownership, rollback on failure, and temporary file cleanup.
- */
-async function uploadDocument(req, res, next) {
-  const stagedPath = req.file?.path;
+function formatUploadedDocumentSummary(createdDoc) {
+  return {
+    documentId: String(createdDoc._id),
+    documentName: createdDoc.documentName,
+    documentType: createdDoc.documentType,
+    category: createdDoc.category,
+    pageCount: createdDoc.pageCount ?? null,
+    chunkCount: createdDoc.chunkCount,
+    status: createdDoc.status,
+  };
+}
+
+async function processAndPersistSingleFile({
+  file,
+  userObjectId,
+  documentType,
+  category,
+  ownerId,
+  title,
+}) {
+  const stagedPath = file?.path;
+  if (!stagedPath) {
+    throw new AppError(400, 'FILE_REQUIRED', 'A document file is required.');
+  }
 
   try {
-    if (!req.user || !mongoose.isValidObjectId(req.user.id)) {
-      return next(new AppError(401, 'UNAUTHORIZED', 'Authentication is required.'));
-    }
-
-    if (!req.file || !stagedPath) {
-      return next(new AppError(400, 'FILE_REQUIRED', 'A document file is required.'));
-    }
-
-    const { documentType, category = 'other', title } = req.body;
-
-    if (documentType === 'official' && !STAFF_OR_ADMIN_ROLES.has(req.user.role)) {
-      return next(
-        new AppError(
-          403,
-          'FORBIDDEN',
-          'Only staff or admin users can upload official documents.'
-        )
-      );
-    }
-
-    const userObjectId = new mongoose.Types.ObjectId(req.user.id);
-    const ownerId = documentType === 'personal' ? userObjectId : null;
-    const normalizedMimeType = String(req.file.mimetype || '')
+    const normalizedMimeType = String(file.mimetype || '')
       .split(';')[0]
       .trim()
       .toLowerCase();
     const documentName =
       typeof title === 'string' && title.trim()
         ? sanitizeDocumentName(title)
-        : req.file.sanitizedDocumentName || sanitizeDocumentName(req.file.originalname);
+        : file.sanitizedDocumentName || sanitizeDocumentName(file.originalname);
 
     const processed = await docProcessingService.processDocument(
       {
@@ -308,7 +304,7 @@ async function uploadDocument(req, res, next) {
       documentName,
       category,
       mimeType: normalizedMimeType,
-      fileSizeBytes: req.file.size,
+      fileSizeBytes: file.size,
       pageCount: processed.pageCount ?? null,
       chunkCount: processed.chunks.length,
       status: 'indexed',
@@ -323,25 +319,178 @@ async function uploadDocument(req, res, next) {
       embeddings
     );
 
+    return formatUploadedDocumentSummary(createdDoc);
+  } finally {
+    await cleanupTempFile(stagedPath).catch(() => {});
+  }
+}
+
+/**
+ * POST /api/documents
+ * Uploads, validates, extracts, chunks, embeds, and persists one (single-file) or
+ * up to 10 (batch) official/personal documents.
+ * Guarantees server-assigned ownership, rollback on failure, per-file status, and temp cleanup.
+ */
+async function uploadDocument(req, res, next) {
+  const stagedFiles = Array.isArray(req.uploadedFiles)
+    ? req.uploadedFiles
+    : req.file
+      ? [req.file]
+      : [];
+
+  try {
+    if (!req.user || !mongoose.isValidObjectId(req.user.id)) {
+      return next(new AppError(401, 'UNAUTHORIZED', 'Authentication is required.'));
+    }
+
+    if (stagedFiles.length === 0) {
+      return next(new AppError(400, 'FILE_REQUIRED', 'A document file is required.'));
+    }
+
+    const { documentType, category = 'other', title } = req.body;
+
+    if (documentType === 'official' && !STAFF_OR_ADMIN_ROLES.has(req.user.role)) {
+      return next(
+        new AppError(
+          403,
+          'FORBIDDEN',
+          'Only staff or admin users can upload official documents.'
+        )
+      );
+    }
+
+    const userObjectId = new mongoose.Types.ObjectId(req.user.id);
+    const ownerId = documentType === 'personal' ? userObjectId : null;
+
+    if (!req.isBatchUpload && stagedFiles.length === 1) {
+      const uploadedSummary = await processAndPersistSingleFile({
+        file: stagedFiles[0],
+        userObjectId,
+        documentType,
+        category,
+        ownerId,
+        title,
+      });
+
+      return res.status(201).json({
+        success: true,
+        message: 'Document uploaded and indexed successfully.',
+        data: uploadedSummary,
+      });
+    }
+
+    const results = [];
+    const uploadedDocuments = [];
+
+    for (const item of stagedFiles) {
+      const safeFileName =
+        item.sanitizedDocumentName || sanitizeDocumentName(item.originalname);
+
+      if (item.validationError) {
+        results.push({
+          fileName: safeFileName,
+          status: 'failed',
+          error: {
+            code: item.validationError.code || 'UPLOAD_ERROR',
+            message: item.validationError.message || 'File validation failed.',
+          },
+          _statusCode: item.validationError.statusCode || 400,
+        });
+        continue;
+      }
+
+      try {
+        const uploadedSummary = await processAndPersistSingleFile({
+          file: item,
+          userObjectId,
+          documentType,
+          category,
+          ownerId,
+          title: stagedFiles.length === 1 ? title : undefined,
+        });
+
+        uploadedDocuments.push(uploadedSummary);
+        results.push({
+          fileName: uploadedSummary.documentName,
+          status: uploadedSummary.status || 'indexed',
+          document: uploadedSummary,
+        });
+      } catch (err) {
+        const safeErr = toSafeClientError(mapRagError(err));
+        results.push({
+          fileName: safeFileName,
+          status: 'failed',
+          error: {
+            code: safeErr.code,
+            message: safeErr.message,
+          },
+          _statusCode: safeErr.statusCode,
+        });
+      }
+    }
+
+    const summary = {
+      total: results.length,
+      succeeded: uploadedDocuments.length,
+      failed: results.length - uploadedDocuments.length,
+    };
+
+    const sanitizedResults = results.map((entry) => {
+      if (!entry._statusCode) {
+        return entry;
+      }
+      const { _statusCode, ...rest } = entry;
+      return rest;
+    });
+
+    if (summary.succeeded === 0) {
+      const firstFailed = results.find((entry) => entry.status === 'failed');
+      const failureStatus = firstFailed?._statusCode || 400;
+      const failureError = firstFailed?.error || {
+        code: 'UPLOAD_ERROR',
+        message: 'All uploaded files failed validation or processing.',
+      };
+
+      return res.status(failureStatus).json({
+        error: failureError,
+        data: {
+          results: sanitizedResults,
+          documents: [],
+          summary,
+        },
+      });
+    }
+
+    if (summary.failed > 0) {
+      return res.status(207).json({
+        success: true,
+        message: `Uploaded ${summary.succeeded} of ${summary.total} documents; ${summary.failed} failed.`,
+        data: {
+          results: sanitizedResults,
+          documents: uploadedDocuments,
+          summary,
+        },
+      });
+    }
+
     return res.status(201).json({
       success: true,
-      message: 'Document uploaded and indexed successfully.',
+      message: `${summary.succeeded} document(s) uploaded and indexed successfully.`,
       data: {
-        documentId: String(createdDoc._id),
-        documentName: createdDoc.documentName,
-        documentType: createdDoc.documentType,
-        category: createdDoc.category,
-        pageCount: createdDoc.pageCount ?? null,
-        chunkCount: createdDoc.chunkCount,
-        status: createdDoc.status,
+        results: sanitizedResults,
+        documents: uploadedDocuments,
+        summary,
       },
     });
   } catch (err) {
     return next(mapRagError(err));
   } finally {
-    if (stagedPath) {
-      await cleanupTempFile(stagedPath).catch(() => {});
-    }
+    await Promise.allSettled(
+      stagedFiles
+        .map((f) => f?.path)
+        .filter((p) => typeof p === 'string' && p.trim().length > 0)
+        .map((p) => cleanupTempFile(p))
+    );
   }
 }
 

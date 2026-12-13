@@ -12,6 +12,7 @@ const {
 
 const REPO_ROOT = path.resolve(__dirname, '../..');
 const HEADER_INSPECTION_BYTES = 16;
+const MAX_UPLOAD_FILES = 10;
 
 function resolveUploadDir(uploadDir = env.UPLOAD_DIR) {
   const configured = String(uploadDir || 'server/uploads').trim() || 'server/uploads';
@@ -107,15 +108,72 @@ const storage = multer.diskStorage({
 
 const maxFileSizeBytes = Math.floor(env.MAX_UPLOAD_SIZE_MB * 1024 * 1024);
 
-const uploadSingle = multer({
+function collectRequestStagedFiles(req) {
+  const list = [];
+  if (req.file) {
+    list.push(req.file);
+  }
+  if (req.files && typeof req.files === 'object') {
+    for (const group of Object.values(req.files)) {
+      if (Array.isArray(group)) {
+        list.push(...group);
+      }
+    }
+  }
+  return list;
+}
+
+async function cleanupStagedFiles(files) {
+  const paths = Array.from(
+    new Set(
+      (files || [])
+        .map((item) => item?.path)
+        .filter((p) => typeof p === 'string' && p.trim().length > 0)
+    )
+  );
+  await Promise.allSettled(paths.map((filePath) => cleanupTempFile(filePath)));
+}
+
+const uploadFields = multer({
   storage,
   limits: {
     fileSize: maxFileSizeBytes,
-    files: 1,
+    files: MAX_UPLOAD_FILES,
   },
-  fileFilter(_req, file, cb) {
+  fileFilter(req, file, cb) {
+    const order = Number.isInteger(req._uploadOrderCounter) ? req._uploadOrderCounter : 0;
+    req._uploadOrderCounter = order + 1;
+    file._uploadOrder = order;
+
+    if (req._uploadOrderCounter > MAX_UPLOAD_FILES) {
+      return cb(
+        new AppError(
+          400,
+          'TOO_MANY_FILES',
+          `A maximum of ${MAX_UPLOAD_FILES} files can be uploaded at once.`
+        )
+      );
+    }
+
     const ext = getAllowedExtension(file.originalname, file.mimetype);
     if (!ext) {
+      if (file.fieldname === 'files') {
+        if (!Array.isArray(req.rejectedUploadFiles)) {
+          req.rejectedUploadFiles = [];
+        }
+        req.rejectedUploadFiles.push({
+          _uploadOrder: order,
+          originalname: file.originalname,
+          mimetype: file.mimetype,
+          validationError: {
+            statusCode: 400,
+            code: 'INVALID_FILE_TYPE',
+            message: 'Only PDF, DOCX, and TXT files with matching MIME types are allowed.',
+          },
+        });
+        return cb(null, false);
+      }
+
       return cb(
         new AppError(
           400,
@@ -126,75 +184,143 @@ const uploadSingle = multer({
     }
     return cb(null, true);
   },
-}).single('file');
+}).fields([
+  { name: 'file', maxCount: MAX_UPLOAD_FILES },
+  { name: 'files', maxCount: MAX_UPLOAD_FILES },
+]);
+
+async function validateStagedUploadItem(file) {
+  const stagedPath = file.path;
+  const ext = getAllowedExtension(file.originalname, file.mimetype);
+
+  if (!ext) {
+    await cleanupTempFile(stagedPath).catch(() => {});
+    return {
+      ok: false,
+      error: new AppError(
+        400,
+        'INVALID_FILE_TYPE',
+        'Only PDF, DOCX, and TXT files with matching MIME types are allowed.'
+      ),
+    };
+  }
+
+  if (!Number.isFinite(file.size) || file.size <= 0) {
+    await cleanupTempFile(stagedPath).catch(() => {});
+    return {
+      ok: false,
+      error: new AppError(400, 'EMPTY_FILE', 'Uploaded file cannot be empty.'),
+    };
+  }
+
+  const buffer = await readBufferForSignatureCheck(stagedPath, ext);
+  if (!buffer || !hasValidFileSignature(buffer, ext)) {
+    await cleanupTempFile(stagedPath).catch(() => {});
+    return {
+      ok: false,
+      error: new AppError(
+        400,
+        'INVALID_FILE_SIGNATURE',
+        'Uploaded file content does not match its declared file type.'
+      ),
+    };
+  }
+
+  file.extension = ext;
+  file.sanitizedDocumentName = sanitizeDocumentName(file.originalname);
+  return { ok: true };
+}
 
 /**
- * Express middleware handling single-file multipart document uploads into `server/uploads/`.
- * Enforces size, extension, MIME type, non-empty size, file signature, and automatic cleanup.
+ * Express middleware handling single-file (`file`) and multi-file (`files`, up to 10)
+ * multipart document uploads into `server/uploads/`.
+ * Enforces count, size, extension, MIME type, non-empty size, file signature, and automatic cleanup.
  */
 function uploadDocumentFile(req, res, next) {
-  uploadSingle(req, res, async (multerErr) => {
+  uploadFields(req, res, async (multerErr) => {
+    const stagedFiles = collectRequestStagedFiles(req);
+    const rejectedFiles = Array.isArray(req.rejectedUploadFiles)
+      ? req.rejectedUploadFiles
+      : [];
+
     if (multerErr) {
-      if (req.file && req.file.path) {
-        await cleanupTempFile(req.file.path).catch(() => {});
-      }
+      await cleanupStagedFiles(stagedFiles);
       return next(multerErr);
     }
 
-    if (!req.file) {
+    const totalFiles = stagedFiles.length + rejectedFiles.length;
+    if (totalFiles === 0) {
       return next(new AppError(400, 'FILE_REQUIRED', 'A document file is required.'));
     }
 
-    const stagedPath = req.file.path;
-    const ext = getAllowedExtension(req.file.originalname, req.file.mimetype);
-
-    if (!ext) {
-      await cleanupTempFile(stagedPath).catch(() => {});
+    if (totalFiles > MAX_UPLOAD_FILES) {
+      await cleanupStagedFiles(stagedFiles);
       return next(
         new AppError(
           400,
-          'INVALID_FILE_TYPE',
-          'Only PDF, DOCX, and TXT files with matching MIME types are allowed.'
+          'TOO_MANY_FILES',
+          `A maximum of ${MAX_UPLOAD_FILES} files can be uploaded at once.`
         )
       );
     }
 
-    if (!Number.isFinite(req.file.size) || req.file.size <= 0) {
-      await cleanupTempFile(stagedPath).catch(() => {});
-      return next(new AppError(400, 'EMPTY_FILE', 'Uploaded file cannot be empty.'));
-    }
+    const usedBatchField = Boolean(req.files?.files && req.files.files.length > 0) || rejectedFiles.length > 0;
+    const isBatchUpload = usedBatchField || totalFiles > 1;
+    req.isBatchUpload = isBatchUpload;
 
     try {
-      const buffer = await readBufferForSignatureCheck(stagedPath, ext);
-      if (!buffer || !hasValidFileSignature(buffer, ext)) {
-        await cleanupTempFile(stagedPath).catch(() => {});
-        return next(
-          new AppError(
-            400,
-            'INVALID_FILE_SIGNATURE',
-            'Uploaded file content does not match its declared file type.'
-          )
+      if (!isBatchUpload) {
+        const singleFile = stagedFiles[0];
+        const validation = await validateStagedUploadItem(singleFile);
+        if (!validation.ok) {
+          return next(validation.error);
+        }
+
+        req.file = singleFile;
+        req.uploadedFiles = [singleFile];
+      } else {
+        const validatedItems = [];
+        for (const staged of stagedFiles) {
+          const validation = await validateStagedUploadItem(staged);
+          if (validation.ok) {
+            validatedItems.push(staged);
+          } else {
+            validatedItems.push({
+              _uploadOrder: staged._uploadOrder ?? validatedItems.length,
+              originalname: staged.originalname,
+              mimetype: staged.mimetype,
+              sanitizedDocumentName: sanitizeDocumentName(staged.originalname),
+              validationError: {
+                statusCode: validation.error.statusCode,
+                code: validation.error.code,
+                message: validation.error.message,
+              },
+            });
+          }
+        }
+
+        const combined = [...validatedItems, ...rejectedFiles].sort(
+          (a, b) => (a._uploadOrder ?? 0) - (b._uploadOrder ?? 0)
         );
+        req.uploadedFiles = combined;
       }
 
-      req.file.extension = ext;
-      req.file.sanitizedDocumentName = sanitizeDocumentName(req.file.originalname);
-
       const ensureCleanedOnResponseEnd = () => {
-        cleanupTempFile(stagedPath).catch(() => {});
+        cleanupStagedFiles(stagedFiles).catch(() => {});
       };
       res.once('finish', ensureCleanedOnResponseEnd);
       res.once('close', ensureCleanedOnResponseEnd);
 
       return next();
     } catch (err) {
-      await cleanupTempFile(stagedPath).catch(() => {});
+      await cleanupStagedFiles(stagedFiles);
       return next(err);
     }
   });
 }
 
 module.exports = {
+  MAX_UPLOAD_FILES,
   uploadDocumentFile,
   cleanupTempFile,
   resolveUploadDir,

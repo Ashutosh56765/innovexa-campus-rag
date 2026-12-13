@@ -37,6 +37,16 @@ function normalizeKnownError(err) {
         message: 'Uploaded file exceeds the maximum allowed size.',
       };
     }
+    if (
+      err.code === 'LIMIT_FILE_COUNT' ||
+      (err.code === 'LIMIT_UNEXPECTED_FILE' && (err.field === 'file' || err.field === 'files'))
+    ) {
+      return {
+        statusCode: 400,
+        code: 'TOO_MANY_FILES',
+        message: 'A maximum of 10 files can be uploaded at once.',
+      };
+    }
     return {
       statusCode: 400,
       code: 'UPLOAD_ERROR',
@@ -113,6 +123,50 @@ function isTrustedOperationalError(err) {
 }
 
 /**
+ * Resolves any error into a safe HTTP statusCode, code, and message without leaking internals.
+ */
+function toSafeClientError(err) {
+  const normalized = normalizeKnownError(err);
+  if (normalized) {
+    return normalized;
+  }
+
+  const rawStatus = Number.isInteger(err?.statusCode) ? err.statusCode : 500;
+  const statusCode = rawStatus >= 400 && rawStatus < 600 ? rawStatus : 500;
+  const isOperational = isTrustedOperationalError(err);
+  const hasSafeCode = typeof err?.code === 'string' && err.code.trim().length > 0;
+  const safeOperationalMessage =
+    typeof err?.message === 'string' && err.message.trim().length > 0
+      ? sanitizeLogText(err.message).trim()
+      : '';
+
+  if (statusCode < 500) {
+    return {
+      statusCode,
+      code: isOperational && hasSafeCode ? err.code.trim() : 'REQUEST_ERROR',
+      message:
+        isOperational && safeOperationalMessage
+          ? safeOperationalMessage
+          : 'Request could not be processed.',
+    };
+  }
+
+  if (isOperational && (statusCode === 502 || statusCode === 503 || statusCode === 504)) {
+    return {
+      statusCode,
+      code: hasSafeCode ? err.code.trim() : 'SERVICE_UNAVAILABLE',
+      message: safeOperationalMessage || 'An upstream service error occurred.',
+    };
+  }
+
+  return {
+    statusCode,
+    code: isOperational && hasSafeCode ? err.code.trim() : 'INTERNAL_SERVER_ERROR',
+    message: 'An unexpected server error occurred.',
+  };
+}
+
+/**
  * Centralized Express error handler.
  * Forces INTERNAL_SERVER_ERROR on unexpected 500s and never leaks internal driver codes,
  * stack traces, query strings, env values, or database credentials.
@@ -122,38 +176,7 @@ function errorHandler(err, req, res, next) {
     return next(err);
   }
 
-  const normalized = normalizeKnownError(err);
-
-  let statusCode;
-  let code;
-  let message;
-
-  if (normalized) {
-    ({ statusCode, code, message } = normalized);
-  } else {
-    const rawStatus = Number.isInteger(err?.statusCode) ? err.statusCode : 500;
-    statusCode = rawStatus >= 400 && rawStatus < 600 ? rawStatus : 500;
-    const isOperational = isTrustedOperationalError(err);
-    const hasSafeCode = typeof err?.code === 'string' && err.code.trim().length > 0;
-    const safeOperationalMessage =
-      typeof err?.message === 'string' && err.message.trim().length > 0
-        ? sanitizeLogText(err.message).trim()
-        : '';
-
-    if (statusCode < 500) {
-      code = isOperational && hasSafeCode ? err.code.trim() : 'REQUEST_ERROR';
-      message =
-        isOperational && safeOperationalMessage
-          ? safeOperationalMessage
-          : 'Request could not be processed.';
-    } else if (isOperational && (statusCode === 502 || statusCode === 503 || statusCode === 504)) {
-      code = hasSafeCode ? err.code.trim() : 'SERVICE_UNAVAILABLE';
-      message = safeOperationalMessage || 'An upstream service error occurred.';
-    } else {
-      code = isOperational && hasSafeCode ? err.code.trim() : 'INTERNAL_SERVER_ERROR';
-      message = 'An unexpected server error occurred.';
-    }
-  }
+  const { statusCode, code, message } = toSafeClientError(err);
 
   if (env.NODE_ENV !== 'test') {
     const safePath = sanitizeLogText(req.path || '/');
@@ -173,4 +196,5 @@ module.exports = {
   notFoundHandler,
   errorHandler,
   sanitizeLogText,
+  toSafeClientError,
 };

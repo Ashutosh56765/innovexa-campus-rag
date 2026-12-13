@@ -1,3 +1,4 @@
+import { useEffect } from 'react';
 import Badge from '../components/common/Badge';
 import Button from '../components/common/Button';
 import Card from '../components/common/Card';
@@ -39,10 +40,31 @@ function formatShortDate(value) {
  * quick navigation actions, recent documents, and honest activity state.
  */
 export default function DashboardPage({ onNavigateToChat, onNavigateToDocuments }) {
-  const { documents, isLoading, isDemoMode, loadDocuments } = useDocuments();
+  const { documents, pagination, activeQuery, isLoading, isDemoMode, loadDocuments } =
+    useDocuments();
+
+  useEffect(() => {
+    if (
+      !isDemoMode &&
+      (activeQuery?.documentType !== 'all' ||
+        activeQuery?.category !== 'all' ||
+        activeQuery?.page !== 1 ||
+        (activeQuery?.limit ?? 20) < 100)
+    ) {
+      loadDocuments({ documentType: 'all', category: 'all', page: 1, limit: 100 });
+    }
+    // Reset to unfiltered overview only when Dashboard mounts
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const statsAvailable = !isLoading && !isDemoMode;
-  const totalCount = documents.length;
+  const totalCount =
+    typeof pagination?.totalItems === 'number' ? pagination.totalItems : documents.length;
+  const hasMultiplePages =
+    typeof pagination?.totalPages === 'number' && pagination.totalPages > 1;
+  const pageScopeNote = hasMultiplePages
+    ? `Loaded page (${documents.length} of ${totalCount})`
+    : null;
   const indexedCount = documents.filter((doc) => doc.status === 'indexed').length;
   const processingCount = documents.filter(
     (doc) => doc.status === 'processing' || doc.status === 'uploading'
@@ -72,7 +94,7 @@ export default function DashboardPage({ onNavigateToChat, onNavigateToDocuments 
         ? 'Requires /api/documents'
         : isLoading
           ? 'Loading library...'
-          : 'Ready for vector retrieval',
+          : pageScopeNote || 'Ready for vector retrieval',
       icon: CheckCircleIcon,
       tone: 'is-success',
     },
@@ -83,7 +105,7 @@ export default function DashboardPage({ onNavigateToChat, onNavigateToDocuments 
         ? 'Requires /api/documents'
         : isLoading
           ? 'Loading library...'
-          : 'Currently chunking & embedding',
+          : pageScopeNote || 'Currently chunking & embedding',
       icon: ClockIcon,
       tone: 'is-info',
     },
@@ -94,7 +116,7 @@ export default function DashboardPage({ onNavigateToChat, onNavigateToDocuments 
         ? 'Requires /api/documents'
         : isLoading
           ? 'Loading library...'
-          : 'Needs attention or re-upload',
+          : pageScopeNote || 'Needs attention or re-upload',
       icon: AlertCircleIcon,
       tone: 'is-error',
     },
@@ -114,7 +136,11 @@ export default function DashboardPage({ onNavigateToChat, onNavigateToDocuments 
         }
         actions={
           <>
-            <Button variant="secondary" onClick={loadDocuments} disabled={isLoading}>
+            <Button
+              variant="secondary"
+              onClick={() => loadDocuments({ documentType: 'all', category: 'all', page: 1, limit: 100 })}
+              disabled={isLoading}
+            >
               {isLoading ? 'Refreshing...' : 'Refresh'}
             </Button>
             <Button variant="primary" onClick={onNavigateToChat}>

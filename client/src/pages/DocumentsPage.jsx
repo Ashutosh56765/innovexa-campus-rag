@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import '../assets/documents.css';
 import Badge from '../components/common/Badge';
 import Button from '../components/common/Button';
@@ -29,6 +29,7 @@ export default function DocumentsPage({
   onSearchQueryChange,
   onNavigateToChat,
 }) {
+  const [selectedDocumentType, setSelectedDocumentType] = useState('personal');
   const [selectedCategory, setSelectedCategory] = useState('other');
   const [activeTab, setActiveTab] = useState('all');
   const [filterCategory, setFilterCategory] = useState('all');
@@ -36,7 +37,9 @@ export default function DocumentsPage({
   const {
     documents,
     pagination,
+    activeQuery,
     userRole,
+    canUploadOfficial,
     isLoading,
     isUploading,
     uploadProgress,
@@ -49,11 +52,25 @@ export default function DocumentsPage({
     removeDocument,
   } = useDocuments();
 
+  useEffect(() => {
+    if (
+      !isDemoMode &&
+      (activeQuery?.documentType !== 'all' ||
+        activeQuery?.category !== 'all' ||
+        activeQuery?.page !== 1)
+    ) {
+      loadDocuments({ documentType: 'all', category: 'all', page: 1, limit: 20 });
+    }
+    // Reset stale filtered library only when DocumentsPage mounts
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const resolvedApiType =
     activeTab === 'official' || activeTab === 'personal' ? activeTab : 'all';
 
   const handleFilesSelected = async (fileList) => {
     await uploadDocumentsSequentially(fileList, {
+      documentType: canUploadOfficial ? selectedDocumentType : 'personal',
       category: selectedCategory,
     });
   };
@@ -202,6 +219,9 @@ export default function DocumentsPage({
       )}
 
       <DocumentUploadDropzone
+        canUploadOfficial={canUploadOfficial}
+        documentType={canUploadOfficial ? selectedDocumentType : 'personal'}
+        onDocumentTypeChange={setSelectedDocumentType}
         category={selectedCategory}
         onCategoryChange={setSelectedCategory}
         onFilesSelected={handleFilesSelected}

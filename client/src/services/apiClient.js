@@ -38,11 +38,11 @@ export function getAuthToken() {
   }
 }
 
-export function setAuthToken(token) {
+export function setAuthToken(token, { rememberMe = true } = {}) {
   const normalized = typeof token === 'string' ? token.trim() : '';
   memoryToken = normalized;
   try {
-    if (normalized) {
+    if (normalized && rememberMe) {
       window.sessionStorage.setItem(TOKEN_STORAGE_KEY, normalized);
     } else {
       window.sessionStorage.removeItem(TOKEN_STORAGE_KEY);
@@ -69,6 +69,7 @@ export class ApiError extends Error {
       code = 'API_ERROR',
       isNetworkError = false,
       isServiceUnavailable = false,
+      details = null,
     } = {}
   ) {
     super(message);
@@ -77,6 +78,7 @@ export class ApiError extends Error {
     this.code = code;
     this.isNetworkError = isNetworkError;
     this.isServiceUnavailable = isServiceUnavailable || status === 503;
+    this.details = details;
   }
 }
 
@@ -124,7 +126,10 @@ async function parseErrorBody(response, fallbackMessage) {
         ? data.message.trim()
         : fallbackMessage;
 
-  return { code, message };
+  const details =
+    data?.data && typeof data.data === 'object' ? data.data : null;
+
+  return { code, message, details };
 }
 
 /**
@@ -203,6 +208,7 @@ export async function apiRequest(
       status: response.status,
       code: parsed.code,
       isServiceUnavailable: response.status === 503,
+      details: parsed.details,
     });
 
     if (response.status === 401 && notifyOnUnauthorized && unauthorizedListener) {

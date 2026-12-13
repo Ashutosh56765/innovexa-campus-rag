@@ -787,6 +787,133 @@ describe('INNOVEXA Backend Integration & Unit Tests', () => {
       assert.equal(deletedDocId, DOC_ID_1);
     });
 
+    it('uploads and indexes up to 10 files in a single POST /api/documents batch request', async () => {
+      let createdCount = 0;
+      mock.method(ragService, 'embedChunks', async (chunks) =>
+        chunks.map(() => [0.1, 0.2, 0.3, 0.4])
+      );
+      mock.method(Document, 'create', async (doc) => {
+        createdCount += 1;
+        return {
+          ...doc,
+          _id: new mongoose.Types.ObjectId(),
+        };
+      });
+      mock.method(DocumentChunk, 'insertMany', async (chunks) => chunks);
+
+      const form = new FormData();
+      form.append('documentType', 'personal');
+      form.append('category', 'syllabus');
+      for (let i = 1; i <= 10; i += 1) {
+        form.append(
+          'files',
+          new Blob([`Syllabus unit ${i} covers campus policy ${i}.`], { type: 'text/plain' }),
+          `unit_${i}.txt`
+        );
+      }
+
+      const res = await fetch(`${baseUrl}/api/documents`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${studentToken}` },
+        body: form,
+      });
+
+      assert.equal(res.status, 201);
+      const body = await res.json();
+      assert.equal(body.success, true);
+      assert.equal(createdCount, 10);
+      assert.equal(body.data.summary.total, 10);
+      assert.equal(body.data.summary.succeeded, 10);
+      assert.equal(body.data.summary.failed, 0);
+      assert.equal(body.data.documents.length, 10);
+      assert.equal(body.data.results.length, 10);
+      assert.ok(body.data.results.every((entry) => entry.status === 'indexed' && entry.document));
+    });
+
+    it('rejects 11 files in a single POST /api/documents upload and cleans up staged temp files', async () => {
+      const form = new FormData();
+      form.append('documentType', 'personal');
+      for (let i = 1; i <= 11; i += 1) {
+        form.append(
+          'files',
+          new Blob([`Note ${i}`], { type: 'text/plain' }),
+          `note_${i}.txt`
+        );
+      }
+
+      const res = await fetch(`${baseUrl}/api/documents`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${studentToken}` },
+        body: form,
+      });
+
+      assert.equal(res.status, 400);
+      const body = await res.json();
+      assert.equal(body.error.code, 'TOO_MANY_FILES');
+    });
+
+    it('handles partial failures in multi-file uploads without failing valid files', async () => {
+      mock.method(ragService, 'embedChunks', async (chunks) =>
+        chunks.map(() => [0.2, 0.3, 0.4, 0.5])
+      );
+      mock.method(Document, 'create', async (doc) => ({
+        ...doc,
+        _id: new mongoose.Types.ObjectId(),
+      }));
+      mock.method(DocumentChunk, 'insertMany', async (chunks) => chunks);
+
+      const form = new FormData();
+      form.append('documentType', 'personal');
+      form.append('files', new Blob(['Valid campus document one.'], { type: 'text/plain' }), 'valid_one.txt');
+      form.append('files', new Blob(['Not a real PDF'], { type: 'application/pdf' }), 'spoofed.pdf');
+      form.append('files', new Blob(['{"bad":true}'], { type: 'application/json' }), 'bad.json');
+      form.append(
+        'files',
+        new Blob([buildMinimalDocxBuffer('Notes', 'Valid DOCX content.')], {
+          type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        }),
+        'valid_two.docx'
+      );
+
+      const res = await fetch(`${baseUrl}/api/documents`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${studentToken}` },
+        body: form,
+      });
+
+      assert.equal(res.status, 207);
+      const body = await res.json();
+      assert.equal(body.success, true);
+      assert.equal(body.data.summary.total, 4);
+      assert.equal(body.data.summary.succeeded, 2);
+      assert.equal(body.data.summary.failed, 2);
+      assert.equal(body.data.results[0].status, 'indexed');
+      assert.equal(body.data.results[0].document.documentName, 'valid_one.txt');
+      assert.equal(body.data.results[1].status, 'failed');
+      assert.equal(body.data.results[1].error.code, 'INVALID_FILE_SIGNATURE');
+      assert.equal(body.data.results[2].status, 'failed');
+      assert.equal(body.data.results[2].error.code, 'INVALID_FILE_TYPE');
+      assert.equal(body.data.results[3].status, 'indexed');
+      assert.equal(body.data.results[3].document.documentName, 'valid_two.docx');
+    });
+
+    it('enforces official-document role restriction on multi-file batch uploads', async () => {
+      const form = new FormData();
+      form.append('documentType', 'official');
+      form.append('files', new Blob(['File one'], { type: 'text/plain' }), 'one.txt');
+      form.append('files', new Blob(['File two'], { type: 'text/plain' }), 'two.txt');
+
+      const res = await fetch(`${baseUrl}/api/documents`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${studentToken}` },
+        body: form,
+      });
+
+      assert.equal(res.status, 403);
+      const body = await res.json();
+      assert.equal(body.error.code, 'FORBIDDEN');
+    });
+
     it('GET /api/documents enforces ownership filters and DELETE /api/documents/:id blocks cross-user deletion', async () => {
       let capturedFilter = null;
       mock.method(Document, 'find', (filter) => {

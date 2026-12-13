@@ -65,10 +65,15 @@ export function AuthProvider({ children }) {
         if (error?.name === 'AbortError') {
           return;
         }
-        clearAuthToken();
         setCurrentUser(null);
-        if (error?.status === 401) {
+        if (error?.status === 401 || error?.status === 403) {
+          clearAuthToken();
           setSessionNotice('Your previous session expired. Please sign in again.');
+        } else {
+          setSessionNotice(
+            error?.message ||
+              'Unable to verify your session with the server right now. Please try again.'
+          );
         }
       })
       .finally(() => {
@@ -91,7 +96,7 @@ export function AuthProvider({ children }) {
         throw new Error('Authentication succeeded without a bearer token.');
       }
 
-      setAuthToken(authResult.token);
+      setAuthToken(authResult.token, { rememberMe: Boolean(rememberMe) });
       let resolvedUser = authResult.user;
       if (!resolvedUser) {
         resolvedUser = await fetchCurrentUser();
@@ -135,7 +140,7 @@ export function AuthProvider({ children }) {
         throw new Error('Registration succeeded without a bearer token.');
       }
 
-      setAuthToken(authResult.token);
+      setAuthToken(authResult.token, { rememberMe: true });
       let resolvedUser = authResult.user;
       if (!resolvedUser) {
         resolvedUser = await fetchCurrentUser();

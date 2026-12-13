@@ -1,5 +1,6 @@
 export const MAX_UPLOAD_SIZE_MB = 10;
 export const MAX_UPLOAD_SIZE_BYTES = MAX_UPLOAD_SIZE_MB * 1024 * 1024;
+export const MAX_UPLOAD_FILES = 10;
 
 export const ALLOWED_DOCUMENT_EXTENSIONS = ['.pdf', '.docx', '.txt'];
 
@@ -202,23 +203,66 @@ export function validateDocumentFile(file, options = {}) {
 }
 
 /**
- * Validates a list of selected/dropped files, returning accepted File objects and error messages.
+ * Validates a list of selected/dropped files against MAX_UPLOAD_FILES (10) and per-file rules,
+ * returning accepted File objects, per-file rejections, and error messages.
  * @param {FileList | File[]} fileList
- * @returns {{ validFiles: File[], errors: string[] }}
+ * @param {{ maxFiles?: number, maxSizeBytes?: number }} [options]
+ * @returns {{
+ *   validFiles: File[],
+ *   rejectedFiles: Array<{ file: File, fileName: string, error: string }>,
+ *   errors: string[],
+ *   exceedsMaxFiles: boolean
+ * }}
  */
-export function validateDocumentBatch(fileList) {
+export function validateDocumentBatch(fileList, options = {}) {
+  const maxFiles = options.maxFiles ?? MAX_UPLOAD_FILES;
   const files = Array.from(fileList || []);
-  const validFiles = [];
-  const errors = [];
 
-  for (const file of files) {
-    const result = validateDocumentFile(file);
-    if (result.isValid) {
-      validFiles.push(file);
-    } else if (result.error) {
-      errors.push(result.error);
-    }
+  if (files.length > maxFiles) {
+    return {
+      validFiles: [],
+      rejectedFiles: [],
+      errors: [
+        `You can upload a maximum of ${maxFiles} files per upload (${files.length} selected).`,
+      ],
+      exceedsMaxFiles: true,
+    };
   }
 
-  return { validFiles, errors };
+  const validFiles = [];
+  const rejectedFiles = [];
+  const errors = [];
+  const seenKeys = new Set();
+
+  for (const file of files) {
+    const result = validateDocumentFile(file, options);
+    if (!result.isValid) {
+      if (result.error) {
+        errors.push(result.error);
+        rejectedFiles.push({
+          file,
+          fileName: result.sanitizedName || sanitizeDisplayFilename(file?.name),
+          error: result.error,
+        });
+      }
+      continue;
+    }
+
+    const dedupeKey = `${result.sanitizedName}::${file.size}::${file.lastModified ?? 0}`;
+    if (seenKeys.has(dedupeKey)) {
+      const dupError = `"${result.sanitizedName}" was already included in this upload batch.`;
+      errors.push(dupError);
+      rejectedFiles.push({
+        file,
+        fileName: result.sanitizedName,
+        error: dupError,
+      });
+      continue;
+    }
+
+    seenKeys.add(dedupeKey);
+    validFiles.push(file);
+  }
+
+  return { validFiles, rejectedFiles, errors, exceedsMaxFiles: false };
 }

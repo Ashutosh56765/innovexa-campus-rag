@@ -1,9 +1,16 @@
 import { apiRequest } from './apiClient';
 
-function extractAuthPayload(data) {
-  if (!data || typeof data !== 'object') {
+
+function extractAuthPayload(response) {
+  if (!response || typeof response !== 'object') {
     return { token: '', user: null };
   }
+
+  // Backend wraps authentication data inside response.data
+  const data =
+    response.data && typeof response.data === 'object'
+      ? response.data
+      : response;
 
   const token =
     typeof data.token === 'string' && data.token.trim()
@@ -12,7 +19,11 @@ function extractAuthPayload(data) {
         ? data.accessToken.trim()
         : '';
 
-  const rawUser = data.user && typeof data.user === 'object' ? data.user : null;
+  const rawUser =
+    data.user && typeof data.user === 'object'
+      ? data.user
+      : null;
+
   if (!rawUser) {
     return { token, user: null };
   }
@@ -37,7 +48,7 @@ export async function registerUser({ fullName, email, password, signal }) {
   const data = await apiRequest('/auth/register', {
     method: 'POST',
     body: {
-      fullName: fullName.trim(),
+      name: fullName.trim(),
       email: email.trim().toLowerCase(),
       password,
     },
