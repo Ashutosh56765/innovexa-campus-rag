@@ -20,7 +20,7 @@ export default function AuthLayout({ children }) {
           </header>
 
           <div className="auth-brand-copy">
-            <span className="auth-pill">Campus Knowledge AI</span>
+            <span className="auth-pill">Academic AI Project</span>
             <h1>Answers grounded in your official campus documents.</h1>
             <p className="auth-brand-lead">
               Search handbooks, examination schedules, syllabi, and personal study notes in one
@@ -45,8 +45,12 @@ export default function AuthLayout({ children }) {
           </div>
 
           <footer className="auth-brand-footer">
-            <p>Institutional access &middot; Grounded RAG citations &middot; Private student uploads</p>
-          </footer>
+  <p>Academic Capstone Project &middot; AI-Powered Document Q&amp;A &middot;  Student Privacy</p>
+  <p>
+    INNOVEXA is an academic capstone prototype developed by a student team.
+    It is not an official university website or authentication portal.
+  </p>
+</footer>
         </div>
       </aside>
 

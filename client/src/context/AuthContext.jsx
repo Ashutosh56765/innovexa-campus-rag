@@ -115,9 +115,9 @@ export function AuthProvider({ children }) {
       };
     } catch (error) {
       // Never silently switch to mock auth on real credential/validation failures (400/401/403/etc.).
-      if (!isAuthEndpointUnavailable(error)) {
-        throw error;
-      }
+      if (!isAuthEndpointUnavailable(error) || import.meta.env.PROD) {
+  throw error;
+}
 
       const mockResult = await submitMockLogin({ email, rememberMe });
       clearAuthToken();
@@ -158,9 +158,9 @@ export function AuthProvider({ children }) {
         user: resolvedUser,
       };
     } catch (error) {
-      if (!isAuthEndpointUnavailable(error)) {
-        throw error;
-      }
+     if (!isAuthEndpointUnavailable(error) || import.meta.env.PROD) {
+  throw error;
+}
 
       const mockResult = await submitMockRegister({ fullName, email });
       clearAuthToken();
